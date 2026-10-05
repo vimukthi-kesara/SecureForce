@@ -1,0 +1,67 @@
+# SecureForce Project Status
+
+## Project
+
+**Project Name:** SecureForce
+**System:** Staff and Rota Automation System
+**Client:** SST Security Service (Pvt) Ltd.
+**Course:** EER4189
+
+## Overall Progress
+
+The SecureForce project has progressed from requirements and proposal development into project planning, UI/UX design, repository setup, and initial development preparation.
+
+## Completed Work
+
+* Project proposal completed
+* System requirements identified
+* User stories prepared
+* Jira project workspace established
+* 47 user stories organized across six project sprints
+* Initial project stories progressed based on completed proposal work
+* GitHub repository established
+* Repository documentation structure created
+* GitHub issue templates configured
+* Initial GitHub issues created for major development areas
+* Feature-based Git branches established
+* Figma UI/UX design initiated
+* Mobile UI prototype developed
+* Navy-blue visual theme selected to align with client branding
+
+## Current Work
+
+Current project activities include:
+
+* Refinement of the UI/UX prototype
+* Development preparation for frontend implementation
+* Planning authentication and user management
+* Planning staff management functionality
+* Planning rota and shift management
+* Preparing supporting project documentation
+
+## Remaining Work
+
+The following areas remain to be completed during the implementation phase:
+
+* Web/admin UI refinement
+* Frontend implementation
+* Backend implementation
+* Database implementation
+* GPS and location functionality
+* Payroll functionality
+* Notification functionality
+* System integration
+* Testing and defect resolution
+* Final system refinement
+
+## Project Management
+
+Jira is used for sprint planning, user-story tracking and project progress monitoring.
+
+GitHub is used for version control, repository management, issues, branches and project documentation.
+
+Figma is used for UI/UX design and prototyping.
+
+## Progress Monitoring
+
+Project progress will continue to be monitored through Jira sprint activity, GitHub development activity, design updates, testing evidence, project meetings and retrospectives.
