@@ -1,0 +1,49 @@
+# SecureForce UI Design Progress
+
+## Overview
+
+The SecureForce user interface has been designed using Figma based on the system requirements and identified user roles.
+
+The design work focuses on providing simple, consistent and responsive interfaces for security staff and administrators.
+
+## Design Groups
+
+### Mobile Staff Interface
+
+The mobile interface is intended for security staff and provides access to relevant system functions such as:
+
+* Login and authentication
+* Staff dashboard
+* Rota and shift information
+* Location-related functionality
+* Notifications
+* Profile and account information
+
+### Web / Admin Interface
+
+The web interface is intended for administrators and supports administrative functions such as:
+
+* Administrator login
+* Staff management
+* Rota management
+* Payroll-related management
+* Notifications
+* Administrative dashboard functions
+
+## Visual Design
+
+A navy-blue colour theme has been selected to provide a professional appearance and align the system with the client's SST Security Service branding.
+
+The interfaces follow a consistent design approach with clear navigation, readable information, reusable components and responsive layouts.
+
+## Current Progress
+
+The mobile UI prototype has been developed in Figma.
+
+The web/admin interface design is being developed and refined as part of the ongoing project work.
+
+## Development Use
+
+The approved Figma prototype will be used as the visual reference during frontend implementation.
+
+Further design changes will be documented as the system requirements and implementation progress.
