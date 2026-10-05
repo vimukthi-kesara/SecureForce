@@ -1,0 +1,36 @@
+# Requirements Traceability
+
+## Purpose
+
+This document provides a link between the SecureForce system requirements, user stories, Jira sprint planning, and the planned system implementation.
+
+## Requirement Areas
+
+| Area                             | Description                                                                 | Project Tracking |
+| -------------------------------- | --------------------------------------------------------------------------- | ---------------- |
+| Project Setup & Requirements     | Define project scope, objectives, requirements and system architecture      | Jira             |
+| UI/UX Design                     | Design wireframes, navigation flows and responsive interfaces               | Jira / Figma     |
+| Authentication & User Management | User registration, login, roles and account management                      | Jira             |
+| Staff Management                 | Add, view, update, remove, search and filter staff                          | Jira             |
+| Rota Management                  | Create, assign, view and update staff rotas and identify conflicts          | Jira             |
+| GPS & Location                   | Capture and use staff location information for relevant shift functionality | Jira             |
+| Payroll Management               | Manage working hours, pay information and payroll records                   | Jira             |
+| Notifications                    | Provide shift and rota-change notifications                                 | Jira             |
+
+## Jira Integration
+
+Jira is used to break the project requirements into manageable user stories and tasks. The stories are distributed across project sprints to support incremental development and progress tracking.
+
+The project currently contains 47 user stories organized across six SecureForce sprints.
+
+## Traceability Approach
+
+Requirements will be traced through the following development flow:
+
+**Requirement → User Story → Jira Sprint → Design → Implementation → Testing**
+
+This approach helps maintain consistency between the original project requirements and the final system implementation.
+
+## Status
+
+Requirements and user-story planning have been established. Detailed implementation and testing evidence will be added as development progresses.
