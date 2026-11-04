@@ -7,6 +7,7 @@ import authRoutes from "./routes/auth.js";
 import { authenticateToken, authorizeRoles } from "./middleware/auth.js";
 import staffRoutes from "./routes/staff.js";
 import userRoutes from "./routes/users.js";
+import rotaRoutes from "./routes/rota.js";
 
 dotenv.config();
 
@@ -19,6 +20,7 @@ app.use(express.json());
 app.use("/api/auth", authRoutes);
 app.use("/api/staff", staffRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/rota", rotaRoutes);
 
 app.get("/", (_req, res) => {
   res.json({ message: "SecureForce API is running!" });
