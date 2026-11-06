@@ -8,6 +8,13 @@ import { authenticateToken, authorizeRoles } from "./middleware/auth.js";
 import staffRoutes from "./routes/staff.js";
 import userRoutes from "./routes/users.js";
 import rotaRoutes from "./routes/rota.js";
+import payrollRoutes from "./routes/payroll.js";
+import attendanceRoutes from "./routes/attendance.js";
+import dashboardRoutes from "./routes/dashboard.js";
+import reportsRoutes from "./routes/reports.js";
+import notificationsRoutes from "./routes/notifications.js";
+import settingsRoutes from "./routes/settings.js";
+import profileRoutes from "./routes/profile.js";
 
 dotenv.config();
 
@@ -21,6 +28,13 @@ app.use("/api/auth", authRoutes);
 app.use("/api/staff", staffRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/rota", rotaRoutes);
+app.use("/api/payroll", payrollRoutes);
+app.use("/api/attendance", attendanceRoutes);
+app.use("/api/dashboard", dashboardRoutes);
+app.use("/api/reports", reportsRoutes);
+app.use("/api/notifications", notificationsRoutes);
+app.use("/api/settings", settingsRoutes);
+app.use("/api/profile", profileRoutes);
 
 app.get("/", (_req, res) => {
   res.json({ message: "SecureForce API is running!" });

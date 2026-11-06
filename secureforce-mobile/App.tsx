@@ -1,5 +1,5 @@
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import { Ionicons } from "@expo/vector-icons";
 import {
@@ -14,6 +14,7 @@ import {
   KeyboardAvoidingView,
   Platform,
 } from "react-native";
+import * as Location from "expo-location";
 
 const API_URL = "http://192.168.8.121:5000";
 
@@ -22,6 +23,32 @@ interface User {
   full_name: string;
   email: string;
   role: string;
+}
+
+interface ApiShift {
+  rota_id: number;
+  staff_id: number;
+  employee_number: string;
+  full_name: string;
+  shift_date: string;
+  start_time: string;
+  end_time: string;
+  site_location: string;
+  site_latitude?: number | null;
+  site_longitude?: number | null;
+  shift_status: string;
+  notes: string | null;
+}
+
+interface ApiAttendance {
+  rota_id: number;
+  check_in_time: string | null;
+  check_out_time: string | null;
+  check_in_latitude: number | null;
+  check_in_longitude: number | null;
+  check_out_latitude: number | null;
+  check_out_longitude: number | null;
+  attendance_status: string;
 }
 
 type Screen =
@@ -70,11 +97,122 @@ export default function App() {
   const [error, setError] = useState("");
   const [token, setToken] = useState("");
   const [user, setUser] = useState<User | null>(null);
-  const [clockedIn, setClockedIn] = useState(false);
+  const [attendanceByRota, setAttendanceByRota] = useState<
+  Record<number, ApiAttendance>
+>({});
+  const [attendanceBusy, setAttendanceBusy] = useState(false);
+  const [locationMessage, setLocationMessage] = useState("");
   const [notificationsTab, setNotificationsTab] = useState("All");
   const [showPassword, setShowPassword] = useState(false);
+  const [myShifts, setMyShifts] = useState<ApiShift[]>([]);
+  const [shiftsLoading, setShiftsLoading] = useState(false);
+  const [shiftsError, setShiftsError] = useState("");
+  const [selectedShift, setSelectedShift] = useState<ApiShift | null>(null);
+
+  
+  useEffect(() => {
+    if (!token) return;
+
+    let active = true;
+
+    const loadMyShifts = async () => {
+      setShiftsLoading(true);
+      setShiftsError("");
+
+      try {
+        const response = await fetch(`${API_URL}/api/rota/my-shifts`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Could not load your shifts");
+        }
+
+        if (active) {
+          setMyShifts(Array.isArray(data.shifts) ? data.shifts : []);
+        }
+      } catch (error) {
+        if (active) {
+          setShiftsError(
+            error instanceof Error ? error.message : "Something went wrong"
+          );
+        }
+      } finally {
+        if (active) {
+          setShiftsLoading(false);
+        }
+      }
+    };
+
+    loadMyShifts();
+
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+
+    let active = true;
+
+    const loadAttendance = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/attendance`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Could not load attendance");
+        }
+
+        if (active) {
+          const records: ApiAttendance[] = Array.isArray(data.attendance)
+            ? data.attendance
+            : [];
+
+          const attendanceMap: Record<number, ApiAttendance> = {};
+
+          records.forEach((record) => {
+            attendanceMap[record.rota_id] = record;
+          });
+
+          setAttendanceByRota(attendanceMap);
+        }
+      } catch (error) {
+        console.error("Load attendance error:", error);
+      }
+    };
+
+    loadAttendance();
+
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
 
   const firstName = user?.full_name?.split(" ")[0] || "John";
+
+  const selectedAttendance = selectedShift
+  ? attendanceByRota[selectedShift.rota_id]
+  : undefined;
+
+const clockedIn = Boolean(
+  selectedAttendance?.check_in_time &&
+  !selectedAttendance?.check_out_time
+);
 
   const handleLogin = async () => {
     setError("");
@@ -126,10 +264,144 @@ export default function App() {
 
   const navigate = (next: Screen) => setScreen(next);
 
-  const completeLocation = () => {
-    setClockedIn(!clockedIn);
+  const completeLocation = async () => {
+  if (!selectedShift) {
+    setLocationMessage("Please select an assigned shift first.");
+    return;
+  }
+
+  if (selectedShift.shift_status.toUpperCase() === "CANCELLED") {
+    setLocationMessage("This shift has been cancelled.");
+    return;
+  }
+
+  if (
+    !clockedIn &&
+    (selectedShift.site_latitude == null ||
+      selectedShift.site_longitude == null)
+  ) {
+    setLocationMessage(
+      "Duty-site GPS coordinates are missing. Please contact your supervisor."
+    );
+    return;
+  }
+
+  try {
+    setAttendanceBusy(true);
+    setLocationMessage("Requesting your current GPS location...");
+
+    const permission =
+      await Location.requestForegroundPermissionsAsync();
+
+    if (permission.status !== "granted") {
+      setLocationMessage(
+        "Location permission is required to record attendance. Please enable it in your phone settings."
+      );
+      return;
+    }
+
+    const position = await Location.getCurrentPositionAsync({
+      accuracy: Location.Accuracy.High,
+    });
+
+    const { latitude, longitude } = position.coords;
+
+    const action = clockedIn ? "check-out" : "check-in";
+
+    const response = await fetch(
+      `${API_URL}/api/attendance/${selectedShift.rota_id}/${action}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          latitude,
+          longitude,
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+  let errorMessage =
+    data.message || "Attendance could not be recorded.";
+
+  if (
+    action === "check-in" &&
+    data.distance !== undefined &&
+    data.allowed_radius !== undefined
+  ) {
+    errorMessage +=
+      `\n\nYour distance: ${data.distance} metres` +
+      `\nPermitted radius: ${data.allowed_radius} metres`;
+  }
+
+  throw new Error(errorMessage);
+}
+
+    if (data.attendance) {
+      setAttendanceByRota((current) => ({
+        ...current,
+        [selectedShift.rota_id]: data.attendance,
+      }));
+    }
+
+    setLocationMessage(
+      action === "check-in"
+        ? "Your check-in was recorded successfully."
+        : "Your check-out was recorded successfully."
+    );
+
     setScreen("dashboard");
-  };
+  } catch (error) {
+    setLocationMessage(
+      error instanceof Error
+        ? error.message
+        : "Unable to retrieve your location or record attendance."
+    );
+  } finally {
+    setAttendanceBusy(false);
+  }
+};
+
+const openClock = () => {
+  const availableShifts = myShifts
+    .filter(
+      (shift) => shift.shift_status.toUpperCase() !== "CANCELLED"
+    )
+    .sort(
+      (a, b) =>
+        new Date(a.shift_date).getTime() -
+        new Date(b.shift_date).getTime()
+    );
+
+  const activeShift = availableShifts.find((shift) => {
+    const record = attendanceByRota[shift.rota_id];
+
+    return record?.check_in_time && !record?.check_out_time;
+  });
+
+  const shiftToUse =
+    (selectedShift &&
+      selectedShift.shift_status.toUpperCase() !== "CANCELLED"
+      ? selectedShift
+      : null) ||
+    activeShift ||
+    availableShifts[0];
+
+  if (!shiftToUse) {
+    setLocationMessage("You don't have an assigned shift yet.");
+    navigate("schedule");
+    return;
+  }
+
+  setSelectedShift(shiftToUse);
+  setLocationMessage("");
+  navigate("clock");
+};
 
   const Icon = ({
     name,
@@ -268,39 +540,54 @@ export default function App() {
   };
 
   const ShiftCard = ({
-    title,
-    date,
-    time,
-    location,
-  }: {
-    title: string;
-    date: string;
-    time: string;
-    location: string;
-  }) => (
+  shift,
+  onPress,
+}: {
+  shift: ApiShift;
+  onPress: () => void;
+}) => {
+  const formatTime = (time: string) => {
+    return time.substring(0, 5);
+  };
+
+  const status = shift.shift_status || "SCHEDULED";
+
+  return (
     <TouchableOpacity
       style={styles.shiftCard}
-      onPress={() => navigate("details")}
+      onPress={onPress}
       activeOpacity={0.85}
     >
       <View style={styles.rowBetween}>
-        <Text style={styles.cardTitle}>{title}</Text>
-        <Text style={styles.statusBadge}>Scheduled</Text>
+        <Text style={styles.cardTitle}>
+          {shift.site_location}
+        </Text>
+
+        <Text style={styles.statusBadge}>
+          {status.replace(/_/g, " ")}
+        </Text>
       </View>
 
-      <Text style={styles.shiftDate}>{date}</Text>
+      <Text style={styles.shiftDate}>
+        {shift.employee_number}
+      </Text>
 
       <View style={styles.shiftInfoRow}>
         <Icon name="time-outline" size={15} color={NAVY} />
-        <Text style={styles.shiftInfo}>{time}</Text>
+        <Text style={styles.shiftInfo}>
+          {formatTime(shift.start_time)} - {formatTime(shift.end_time)}
+        </Text>
       </View>
 
       <View style={styles.shiftInfoRow}>
         <Icon name="location-outline" size={15} color={NAVY} />
-        <Text style={styles.shiftInfo}>{location}</Text>
+        <Text style={styles.shiftInfo}>
+          {shift.site_location}
+        </Text>
       </View>
     </TouchableOpacity>
   );
+};
 
   // LOGIN
   if (screen === "login" || !token || !user) {
@@ -431,7 +718,13 @@ export default function App() {
           <View style={styles.overviewCard}>
             <View style={styles.rowBetween}>
               <Text style={styles.overviewTitle}>Today's Overview</Text>
-              <Text style={styles.overviewDate}>May 20, 2024</Text>
+              <Text style={styles.overviewDate}>
+  {new Date().toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  })}
+</Text>
             </View>
 
             <View style={styles.statsRow}>
@@ -476,7 +769,10 @@ export default function App() {
               <TouchableOpacity
                 key={item.label}
                 style={styles.quickItem}
-                onPress={() => navigate(item.target)}
+                onPress={() => {
+  setLocationMessage("");
+  navigate("location");
+}}
               >
                 <View style={styles.quickIconCircle}>
                   <Icon name={item.icon} size={25} color={GREEN} />
@@ -487,23 +783,55 @@ export default function App() {
           </View>
 
           <View style={styles.sectionHeadingRow}>
-            <Text style={styles.sectionTitle}>Upcoming Shift</Text>
-            <TouchableOpacity onPress={() => navigate("schedule")}>
-              <Text style={styles.seeAll}>See All</Text>
-            </TouchableOpacity>
-          </View>
+  <Text style={styles.sectionTitle}>Upcoming Shift</Text>
 
-          <ShiftCard
-            title="Evening Shift"
-            date="Today"
-            time="14:00 - 22:00"
-            location="Main Gate"
-          />
+  <TouchableOpacity onPress={() => navigate("schedule")}>
+    <Text style={styles.seeAll}>See All</Text>
+  </TouchableOpacity>
+</View>
 
-          <View style={styles.startsSoon}>
-            <Icon name="time-outline" size={15} color={GREEN} />
-            <Text style={styles.startsSoonText}>Starts in 2h 15m</Text>
-          </View>
+{shiftsLoading ? (
+  <ActivityIndicator size="large" color={BLUE} />
+) : shiftsError ? (
+  <Text style={styles.shiftInfo}>{shiftsError}</Text>
+) : myShifts.filter(
+    (shift) =>
+      shift.shift_status.toUpperCase() !== "CANCELLED"
+  ).length > 0 ? (
+  <ShiftCard
+    shift={
+      myShifts
+        .filter(
+          (shift) =>
+            shift.shift_status.toUpperCase() !== "CANCELLED"
+        )
+        .sort(
+          (a, b) =>
+            new Date(a.shift_date).getTime() -
+            new Date(b.shift_date).getTime()
+        )[0]
+    }
+    onPress={() => {
+      const upcoming = myShifts
+        .filter(
+          (shift) =>
+            shift.shift_status.toUpperCase() !== "CANCELLED"
+        )
+        .sort(
+          (a, b) =>
+            new Date(a.shift_date).getTime() -
+            new Date(b.shift_date).getTime()
+        )[0];
+
+      setSelectedShift(upcoming);
+      navigate("details");
+    }}
+  />
+) : (
+  <View style={styles.calendarCard}>
+    <Text style={styles.shiftInfo}>No upcoming shifts assigned.</Text>
+  </View>
+)}
         </ScrollView>
 
         <BottomNav />
@@ -512,118 +840,203 @@ export default function App() {
   }
 
   // SCHEDULE
-  if (screen === "schedule") {
-    return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar style="dark" />
-        <Header title="My Schedule" />
+if (screen === "schedule") {
+  const shiftsByDate = myShifts.reduce<Record<string, ApiShift[]>>(
+    (groups, shift) => {
+      const date = shift.shift_date.substring(0, 10);
 
-        <ScrollView contentContainerStyle={styles.page}>
-          <View style={styles.calendarCard}>
-            <View style={styles.calendarHeader}>
-              <Icon name="chevron-back" size={20} color={NAVY} />
-              <Text style={styles.calendarMonth}>May 2024</Text>
-              <Icon name="chevron-forward" size={20} color={NAVY} />
-            </View>
+      if (!groups[date]) {
+        groups[date] = [];
+      }
 
-            <View style={styles.calendarRow}>
-              {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(
-                (day) => (
-                  <Text key={day} style={styles.calendarDay}>
-                    {day}
-                  </Text>
-                )
-              )}
-            </View>
+      groups[date].push(shift);
+      return groups;
+    },
+    {}
+  );
 
-            {[
-              [null, null, 1, 2, 3, 4, 5],
-              [6, 7, 8, 9, 10, 11, 12],
-              [13, 14, 15, 16, 17, 18, 19],
-              [20, 21, 22, 23, 24, 25, 26],
-              [27, 28, 29, 30, 31, null, null],
-            ].map((week, index) => (
-              <View key={index} style={styles.calendarRow}>
-                {week.map((day, i) => (
-                  <View key={i} style={styles.calendarCell}>
-                    {day !== null && (
-                      <Text
-                        style={[
-                          styles.calendarDate,
-                          day === 20 && styles.selectedDate,
-                        ]}
-                      >
-                        {day}
-                      </Text>
-                    )}
-                  </View>
-                ))}
-              </View>
-            ))}
+  const sortedDates = Object.keys(shiftsByDate).sort();
+
+  const formatDate = (date: string) => {
+    const [year, month, day] = date.split("-").map(Number);
+
+    return new Date(year, month - 1, day).toLocaleDateString("en-GB", {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+  };
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <StatusBar style="dark" />
+      <Header title="My Schedule" />
+
+      <ScrollView contentContainerStyle={styles.page}>
+        <Text style={styles.sectionTitle}>My Assigned Shifts</Text>
+
+        {shiftsLoading && (
+          <View style={{ padding: 25, alignItems: "center" }}>
+            <ActivityIndicator size="large" color={BLUE} />
+            <Text style={{ marginTop: 10, color: MUTED }}>
+              Loading your shifts...
+            </Text>
           </View>
+        )}
 
-          <Text style={styles.sectionTitle}>May 20, 2024</Text>
+        {!shiftsLoading && shiftsError !== "" && (
+          <View style={styles.calendarCard}>
+            <Text style={{ color: "#D9534F" }}>
+              {shiftsError}
+            </Text>
+          </View>
+        )}
 
-          <ShiftCard {...shifts[0]} />
+        {!shiftsLoading &&
+          !shiftsError &&
+          myShifts.length === 0 && (
+            <View style={styles.calendarCard}>
+              <Icon
+                name="calendar-outline"
+                size={35}
+                color={MUTED}
+              />
 
-          <Text style={styles.sectionTitle}>May 21, 2024</Text>
+              <Text style={styles.cardTitle}>
+                No Assigned Shifts
+              </Text>
 
-          <ShiftCard {...shifts[1]} />
-        </ScrollView>
+              <Text style={styles.shiftInfo}>
+                You currently have no scheduled shifts.
+              </Text>
+            </View>
+          )}
 
-        <BottomNav />
-      </SafeAreaView>
-    );
-  }
+        {!shiftsLoading &&
+          !shiftsError &&
+          sortedDates.map((date) => (
+            <View key={date}>
+              <Text style={styles.sectionTitle}>
+                {formatDate(date)}
+              </Text>
 
+              {shiftsByDate[date].map((shift) => (
+                <ShiftCard
+                  key={shift.rota_id}
+                  shift={shift}
+                  onPress={() => {
+                    setSelectedShift(shift);
+                    navigate("details");
+                  }}
+                />
+              ))}
+            </View>
+          ))}
+      </ScrollView>
+
+      <BottomNav />
+    </SafeAreaView>
+  );
+}
   // SHIFT DETAILS
-  if (screen === "details") {
+if (screen === "details") {
+  if (!selectedShift) {
     return (
       <SafeAreaView style={styles.container}>
         <StatusBar style="dark" />
         <Header title="Shift Details" back="schedule" />
 
-        <ScrollView contentContainerStyle={styles.page}>
-          <View style={styles.shiftBanner}>
-            <Text style={styles.cardTitle}>Evening Shift</Text>
-            <Text style={styles.statusBadge}>Scheduled</Text>
-          </View>
-
-          <View style={styles.detailsCard}>
-            {[
-              ["calendar-outline", "Date", "May 20, 2024"],
-              ["time-outline", "Time", "14:00 - 22:00 (8 hrs)"],
-              ["location-outline", "Location", "Main Gate"],
-              ["briefcase-outline", "Post", "Security Officer"],
-              ["person-outline", "Supervisor", "Michael Brown"],
-            ].map(([icon, label, value]) => (
-              <View key={label} style={styles.detailRow}>
-                <View style={styles.detailLabel}>
-                  <Icon name={icon} size={17} color={GREEN} />
-                  <Text style={styles.detailLabelText}>{label}</Text>
-                </View>
-                <Text style={styles.detailValue}>{value}</Text>
-              </View>
-            ))}
-
-            <View style={styles.notesSection}>
-              <Text style={styles.detailLabelText}>Notes</Text>
-              <Text style={styles.muted}>
-                Check all entries and ensure visitor log is updated.
-              </Text>
-            </View>
-          </View>
-
-          <PrimaryButton
-            title="VIEW LOCATION"
-            icon="location-outline"
-            onPress={() => navigate("location")}
-          />
-        </ScrollView>
+        <View style={styles.page}>
+          <Text style={styles.muted}>
+            Please select a shift from your schedule.
+          </Text>
+        </View>
       </SafeAreaView>
     );
   }
 
+  const shift = selectedShift;
+
+  const formatDate = (date: string) => {
+    const [year, month, day] = date.substring(0, 10).split("-").map(Number);
+
+    return new Date(year, month - 1, day).toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+  };
+
+  const startTime = shift.start_time.substring(0, 5);
+  const endTime = shift.end_time.substring(0, 5);
+
+  const getDuration = () => {
+    const [startHour, startMinute] = startTime.split(":").map(Number);
+    const [endHour, endMinute] = endTime.split(":").map(Number);
+
+    const start = startHour * 60 + startMinute;
+    const end = endHour * 60 + endMinute;
+
+    return ((end - start) / 60).toFixed(1);
+  };
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <StatusBar style="dark" />
+      <Header title="Shift Details" back="schedule" />
+
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={styles.shiftBanner}>
+          <Text style={styles.cardTitle}>
+            {shift.site_location}
+          </Text>
+
+          <Text style={styles.statusBadge}>
+            {shift.shift_status.replace(/_/g, " ")}
+          </Text>
+        </View>
+
+        <View style={styles.detailsCard}>
+          {[
+            ["calendar-outline", "Date", formatDate(shift.shift_date)],
+            [
+              "time-outline",
+              "Time",
+              `${startTime} - ${endTime} (${getDuration()} hrs)`,
+            ],
+            ["location-outline", "Location", shift.site_location],
+            ["briefcase-outline", "Employee ID", shift.employee_number],
+            ["person-outline", "Assigned Guard", shift.full_name],
+          ].map(([icon, label, value]) => (
+            <View key={label} style={styles.detailRow}>
+              <View style={styles.detailLabel}>
+                <Icon name={icon} size={17} color={GREEN} />
+                <Text style={styles.detailLabelText}>{label}</Text>
+              </View>
+
+              <Text style={styles.detailValue}>{value}</Text>
+            </View>
+          ))}
+
+          <View style={styles.notesSection}>
+            <Text style={styles.detailLabelText}>Shift Notes</Text>
+
+            <Text style={styles.muted}>
+              {shift.notes || "No additional instructions provided."}
+            </Text>
+          </View>
+        </View>
+
+        <PrimaryButton
+          title="VIEW LOCATION"
+          icon="location-outline"
+          onPress={() => navigate("location")}
+        />
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
   // CLOCK IN / OUT
   if (screen === "clock") {
     return (
@@ -663,14 +1076,23 @@ export default function App() {
           </View>
 
           <View style={styles.locationSummary}>
-            <Text style={styles.cardTitle}>Main Gate</Text>
-            <Text style={styles.muted}>Accuracy: 5m</Text>
-          </View>
+  <Text style={styles.cardTitle}>
+    {selectedShift?.site_location || "No shift selected"}
+  </Text>
+  <Text style={styles.muted}>
+    {selectedShift
+      ? `${selectedShift.shift_date.substring(0, 10)} · ${selectedShift.start_time.substring(0, 5)} - ${selectedShift.end_time.substring(0, 5)}`
+      : "Select a shift from your schedule"}
+  </Text>
+</View>
 
           <PrimaryButton
             title={clockedIn ? "CLOCK OUT" : "CLOCK IN"}
             color={clockedIn ? "#E52E32" : GREEN}
-            onPress={() => navigate("location")}
+            onPress={() => {
+  setLocationMessage("");
+  navigate("location");
+}}
           />
 
           <Text style={styles.centerNote}>
@@ -696,25 +1118,42 @@ export default function App() {
               <Icon name="shield-checkmark-outline" size={65} color={GREEN} />
             </View>
 
-            <Text style={styles.locationTitle}>Location Verified</Text>
+            <Text style={styles.locationTitle}>
+  {clockedIn ? "Ready to Check Out" : "Verify Your Location"}
+</Text>
 
-            <Text style={styles.muted}>
-              You are at the correct location.
-            </Text>
+<Text style={styles.muted}>
+  {clockedIn
+    ? "Your current attendance is active."
+    : "Your phone's GPS location will be checked against your assigned duty site."}
+</Text>
 
             <View style={styles.locationInfo}>
-              <Text style={styles.cardTitle}>Main Gate</Text>
-              <Text style={styles.accuracyText}>Accuracy: 5m</Text>
-              <Text style={styles.muted}>
-                Verified at 14:02:15
-              </Text>
-              <Text style={styles.muted}>May 20, 2024</Text>
-            </View>
+  <Text style={styles.cardTitle}>
+    {selectedShift?.site_location || "No shift selected"}
+  </Text>
+
+  <Text style={styles.muted}>
+    {selectedShift
+      ? "Assigned duty site"
+      : "Please select a shift first"}
+  </Text>
+
+  {locationMessage ? (
+    <Text style={styles.error}>{locationMessage}</Text>
+  ) : null}
+</View>
 
             <PrimaryButton
-              title="CONTINUE"
-              onPress={completeLocation}
-            />
+  title={
+    attendanceBusy
+      ? "VERIFYING..."
+      : clockedIn
+        ? "CONFIRM CHECK OUT"
+        : "VERIFY & CHECK IN"
+  }
+  onPress={completeLocation}
+/>
           </View>
         </ScrollView>
 
