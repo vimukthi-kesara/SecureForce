@@ -5,7 +5,7 @@ import { authenticateToken, authorizeRoles } from "../middleware/auth.js";
 
 const router = Router();
 
-router.use(authenticateToken, authorizeRoles("SYSTEM_ADMIN"));
+router.use(authenticateToken);
 
 function validNumber(value: unknown): number | null {
   const number = Number(value);
@@ -37,8 +37,40 @@ function validMonth(value: unknown): string | null {
   return `${value}-01`;
 }
 
+// GET: A signed-in guard can view only their own salary profile and payroll history.
+router.get("/my", async (req: Request, res: Response) => {
+  const auth = req as Request & { user?: { userId: number; role: string } };
+  const userId = auth.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Authentication required" });
+  if (auth.user?.role !== "SECURITY_GUARD") return res.status(403).json({ message: "This view is available to security guards only" });
+  try {
+    const staffResult = await pool.query(
+      `SELECT s.staff_id, s.employee_number, s.full_name, s.employment_status,
+              sp.monthly_basic_salary, sp.shift_allowance_rate, sp.overtime_hourly_rate
+       FROM public.users u
+       JOIN public.staff s ON LOWER(s.email) = LOWER(u.email)
+       LEFT JOIN public.salary_profiles sp ON sp.staff_id = s.staff_id
+       WHERE u.user_id = $1 LIMIT 1`, [userId]
+    );
+    if (!staffResult.rows.length) return res.status(404).json({ message: "Your staff record is not linked to this login. Please contact an administrator." });
+    const staff = staffResult.rows[0];
+    const historyResult = await pool.query(
+      `SELECT pr.payroll_month, pr.payroll_status, pi.basic_salary, pi.shift_count,
+              pi.shift_allowance, pi.overtime_hours, pi.overtime_pay,
+              pi.other_allowances, pi.deductions, pi.gross_pay, pi.net_pay
+       FROM public.payroll_items pi
+       JOIN public.payroll_runs pr ON pr.payroll_run_id = pi.payroll_run_id
+       WHERE pi.staff_id = $1 ORDER BY pr.payroll_month DESC LIMIT 24`, [staff.staff_id]
+    );
+    return res.json({ status: "success", staff, payroll_history: historyResult.rows });
+  } catch (error) {
+    console.error("Load own payroll error:", error);
+    return res.status(500).json({ message: "Unable to retrieve your salary information" });
+  }
+});
+
 // GET: View employee salary profiles
-router.get("/profiles", async (_req: Request, res: Response) => {
+router.get("/profiles", authorizeRoles("SYSTEM_ADMIN"), async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
       SELECT
@@ -65,7 +97,7 @@ router.get("/profiles", async (_req: Request, res: Response) => {
 });
 
 // PUT: Create or update an employee salary profile
-router.put("/profiles/:staffId", async (req: Request, res: Response) => {
+router.put("/profiles/:staffId", authorizeRoles("SYSTEM_ADMIN"), async (req: Request, res: Response) => {
   const staffId = Number(req.params.staffId);
   const {
     monthly_basic_salary,
@@ -133,7 +165,7 @@ router.put("/profiles/:staffId", async (req: Request, res: Response) => {
 });
 
 // GET: Retrieve a monthly payroll summary
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authorizeRoles("SYSTEM_ADMIN"), async (req: Request, res: Response) => {
   const requestedMonth =
     typeof req.query.month === "string"
       ? req.query.month
@@ -215,7 +247,7 @@ router.get("/", async (req: Request, res: Response) => {
 });
 
 // POST: Generate a monthly payroll run
-router.post("/generate", async (req: Request, res: Response) => {
+router.post("/generate", authorizeRoles("SYSTEM_ADMIN"), async (req: Request, res: Response) => {
   const payrollMonth = validMonth(req.body.payroll_month);
   const adjustments = req.body.adjustments ?? [];
 

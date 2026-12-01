@@ -15,6 +15,9 @@ import reportsRoutes from "./routes/reports.js";
 import notificationsRoutes from "./routes/notifications.js";
 import settingsRoutes from "./routes/settings.js";
 import profileRoutes from "./routes/profile.js";
+import emergencyAlertsRoutes from "./routes/emergencyAlerts.js";
+import supportRoutes from "./routes/support.js";
+import incidentsRoutes from "./routes/incidents.js";
 
 dotenv.config();
 
@@ -35,6 +38,9 @@ app.use("/api/reports", reportsRoutes);
 app.use("/api/notifications", notificationsRoutes);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/profile", profileRoutes);
+app.use("/api/emergency-alerts", emergencyAlertsRoutes);
+app.use("/api/support", supportRoutes);
+app.use("/api/incidents", incidentsRoutes);
 
 app.get("/", (_req, res) => {
   res.json({ message: "SecureForce API is running!" });

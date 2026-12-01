@@ -13,10 +13,18 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  Alert,
 } from "react-native";
 import * as Location from "expo-location";
+import * as SQLite from "expo-sqlite";
 
-const API_URL = "http://192.168.8.121:5000";
+// Change this to your laptop IPv4 address when switching between USB tethering and Wi-Fi.
+const API_URL = "http://10.120.81.91:5000";
+const incidentDbPromise = SQLite.openDatabaseAsync("secureforce_incidents.db");
+
+function makeReportId() {
+  return `sf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 interface User {
   user_id: number;
@@ -59,6 +67,14 @@ type Screen =
   | "clock"
   | "location"
   | "notifications"
+  | "incidents"
+  | "profile"
+  | "settings"
+  | "support"
+  | "about"
+  | "sos"
+  | "emergencyAlerts"
+  | "payroll"
   | "more";
 
 const BLUE = "#1769C2";
@@ -74,24 +90,17 @@ const BG = "#F5F7FA";
 const MUTED = "#7A8795";
 const BORDER = "#E4EAF1";
 
-const shifts = [
-  {
-    title: "Evening Shift",
-    date: "May 20, 2024",
-    time: "14:00 - 22:00",
-    location: "Main Gate",
-  },
-  {
-    title: "Night Shift",
-    date: "May 21, 2024",
-    time: "22:00 - 06:00",
-    location: "Warehouse Gate",
-  },
-];
+
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("login");
-  const [email, setEmail] = useState("guard@secureforce.com");
+  const [deviceNow, setDeviceNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const clock = setInterval(() => setDeviceNow(new Date()), 60_000);
+    return () => clearInterval(clock);
+  }, []);
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -108,6 +117,29 @@ export default function App() {
   const [shiftsLoading, setShiftsLoading] = useState(false);
   const [shiftsError, setShiftsError] = useState("");
   const [selectedShift, setSelectedShift] = useState<ApiShift | null>(null);
+  const [incidentCategory, setIncidentCategory] = useState("Security");
+  const [incidentDescription, setIncidentDescription] = useState("");
+  const [incidentBusy, setIncidentBusy] = useState(false);
+  const [incidentMessage, setIncidentMessage] = useState("");
+  const [incidentRows, setIncidentRows] = useState<any[]>([]);
+  const [incidentLoading, setIncidentLoading] = useState(false);
+  const [profileData, setProfileData] = useState<any>(null);
+  const [profileMessage, setProfileMessage] = useState("");
+  const [settingsMessage, setSettingsMessage] = useState("");
+  const [serverStatus, setServerStatus] = useState("Not checked");
+  const [supportSubject, setSupportSubject] = useState("");
+  const [supportMessage, setSupportMessage] = useState("");
+  const [supportFeedback, setSupportFeedback] = useState("");
+  const [supportBusy, setSupportBusy] = useState(false);
+  const [sosBusy, setSosBusy] = useState(false);
+  const [sosMessage, setSosMessage] = useState("");
+  const [sosRows, setSosRows] = useState<any[]>([]);
+  const [sosDetails, setSosDetails] = useState("");
+  const [sosType, setSosType] = useState("Immediate danger");
+  const [sosLoading, setSosLoading] = useState(false);
+  const [myPayroll, setMyPayroll] = useState<any>(null);
+  const [payrollLoading, setPayrollLoading] = useState(false);
+  const [payrollError, setPayrollError] = useState("");
 
   
   useEffect(() => {
@@ -203,7 +235,239 @@ export default function App() {
   }, [token]);
 
 
-  const firstName = user?.full_name?.split(" ")[0] || "John";
+  useEffect(() => {
+    if (!token) return;
+    const syncPendingIncidents = async () => {
+      try {
+        const db = await incidentDbPromise;
+        await db.execAsync(`CREATE TABLE IF NOT EXISTS pending_incidents (
+          report_uuid TEXT PRIMARY KEY NOT NULL,
+          category TEXT NOT NULL,
+          description TEXT NOT NULL,
+          latitude REAL,
+          longitude REAL,
+          occurred_at TEXT NOT NULL
+        );`);
+        const pending = await db.getAllAsync<any>("SELECT * FROM pending_incidents ORDER BY occurred_at ASC");
+        for (const report of pending) {
+          const response = await fetch(`${API_URL}/api/incidents`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify(report),
+          });
+          if (!response.ok) break;
+          await db.runAsync("DELETE FROM pending_incidents WHERE report_uuid = ?", [report.report_uuid]);
+        }
+      } catch (syncError) {
+        console.log("Incident offline queue will retry when connected.", syncError);
+      }
+    };
+    syncPendingIncidents();
+  }, [token, screen]);
+
+  const loadIncidents = async () => {
+    if (!token) return;
+    setIncidentLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/incidents`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not load reports.");
+      setIncidentRows(Array.isArray(data.incidents) ? data.incidents : []);
+    } catch (loadError) {
+      setIncidentMessage(loadError instanceof Error ? loadError.message : "Could not load reports.");
+    } finally {
+      setIncidentLoading(false);
+    }
+  };
+
+  const submitIncident = async () => {
+    const description = incidentDescription.trim();
+    if (description.length < 10) {
+      setIncidentMessage("Please describe the incident using at least 10 characters.");
+      return;
+    }
+    setIncidentBusy(true);
+    setIncidentMessage("");
+    const report: any = {
+      report_uuid: makeReportId(), category: incidentCategory, description,
+      latitude: null, longitude: null, occurred_at: new Date().toISOString(),
+    };
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status === "granted") {
+        try {
+          const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+          report.latitude = position.coords.latitude;
+          report.longitude = position.coords.longitude;
+        } catch { /* GPS is optional for incident submission. */ }
+      }
+      const response = await fetch(`${API_URL}/api/incidents`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(report),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Submission failed.");
+      setIncidentDescription("");
+      setIncidentMessage("Incident report submitted successfully.");
+      await loadIncidents();
+    } catch (submitError) {
+      try {
+        const db = await incidentDbPromise;
+        await db.execAsync(`CREATE TABLE IF NOT EXISTS pending_incidents (
+          report_uuid TEXT PRIMARY KEY NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL,
+          latitude REAL, longitude REAL, occurred_at TEXT NOT NULL
+        );`);
+        await db.runAsync(
+          `INSERT OR REPLACE INTO pending_incidents
+           (report_uuid, category, description, latitude, longitude, occurred_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          [report.report_uuid, report.category, report.description, report.latitude, report.longitude, report.occurred_at]
+        );
+        setIncidentDescription("");
+        setIncidentMessage("No connection to the server. Your report is saved on this phone and will sync automatically when the server is reachable.");
+      } catch (queueError) {
+        setIncidentMessage(submitError instanceof Error ? submitError.message : "Could not submit or save the report.");
+      }
+    } finally {
+      setIncidentBusy(false);
+    }
+  };
+
+  const loadProfile = async () => {
+    if (!token) return;
+    setProfileMessage("");
+    try {
+      const response = await fetch(`${API_URL}/api/profile`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not load profile.");
+      setProfileData(data.user);
+    } catch (e) { setProfileMessage(e instanceof Error ? e.message : "Could not load profile."); }
+  };
+
+  const loadMyPayroll = async () => {
+    if (!token) return;
+    setPayrollLoading(true); setPayrollError("");
+    try {
+      const response = await fetch(`${API_URL}/api/payroll/my`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not load salary information.");
+      setMyPayroll(data);
+    } catch (e) { setPayrollError(e instanceof Error ? e.message : "Could not load salary information."); }
+    finally { setPayrollLoading(false); }
+  };
+
+  const checkServer = async () => {
+    setServerStatus("Checking...");
+    try {
+      const response = await fetch(`${API_URL}/api/health`);
+      if (!response.ok) throw new Error("Server returned an error");
+      setServerStatus("Connected");
+      setSettingsMessage("SecureForce server is reachable.");
+    } catch { setServerStatus("Unavailable"); setSettingsMessage("Cannot reach the server. Check the API address and network connection."); }
+  };
+
+  const submitSupportRequest = async () => {
+    if (supportSubject.trim().length < 3 || supportMessage.trim().length < 10) {
+      setSupportFeedback("Enter a subject and a message of at least 10 characters."); return;
+    }
+    setSupportBusy(true); setSupportFeedback("");
+    try {
+      const response = await fetch(`${API_URL}/api/support`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ subject: supportSubject.trim(), message: supportMessage.trim() })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not send support request.");
+      setSupportSubject(""); setSupportMessage("");
+      setSupportFeedback(`Support request #${data.request?.request_id ?? ""} submitted successfully.`);
+    } catch (e) { setSupportFeedback(e instanceof Error ? e.message : "Could not send support request."); }
+    finally { setSupportBusy(false); }
+  };
+
+  const loadEmergencyAlerts = async () => {
+    if (!token) return;
+    setSosLoading(true);
+    try {
+      const endpoint = user?.role === "SECURITY_GUARD" ? "/api/emergency-alerts/mine" : "/api/emergency-alerts";
+      const response = await fetch(`${API_URL}${endpoint}`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not load emergency alerts.");
+      setSosRows(Array.isArray(data.alerts) ? data.alerts : []);
+      setSosMessage("");
+    } catch (e) { setSosMessage(e instanceof Error ? e.message : "Could not load emergency alerts."); }
+    finally { setSosLoading(false); }
+  };
+
+  const confirmSOS = () => {
+    Alert.alert(
+      "Send emergency SOS?",
+      "This will create an urgent alert for SecureForce supervisors. Send only for a real emergency. If you are in immediate danger, call local emergency services too.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Send SOS", style: "destructive", onPress: () => { void sendSOS(); } },
+      ]
+    );
+  };
+
+  const sendSOS = async () => {
+    if (sosBusy) return;
+    setSosBusy(true); setSosMessage("Getting your location and sending the emergency alert...");
+    let latitude: number | null = null; let longitude: number | null = null;
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status === "granted") {
+        const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+        latitude = position.coords.latitude; longitude = position.coords.longitude;
+      }
+      const activeShift = myShifts.find((shift) => shift.shift_status?.toUpperCase() !== "CANCELLED");
+      const response = await fetch(`${API_URL}/api/emergency-alerts`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ alert_type: sosType, details: sosDetails.trim(), latitude, longitude, rota_id: activeShift?.rota_id ?? null })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "SOS could not be sent.");
+      setSosDetails(""); setSosMessage(`Emergency alert #${data.alert.alert_id} was received by the SecureForce server. This does not yet mean a supervisor has acknowledged it. Keep your phone available and contact emergency services if there is immediate danger.`);
+      await loadEmergencyAlerts();
+    } catch (e) {
+      setSosMessage(`${e instanceof Error ? e.message : "SOS failed."} If you are in immediate danger, call local emergency services or your supervisor directly. Do not rely on this app if the server is unreachable.`);
+    } finally { setSosBusy(false); }
+  };
+
+  const acknowledgeSOS = async (alertId: number) => {
+    try {
+      const response = await fetch(`${API_URL}/api/emergency-alerts/${alertId}/acknowledge`, {
+        method: "PATCH", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ note: "Acknowledged by supervisor." })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not acknowledge alert.");
+      await loadEmergencyAlerts();
+    } catch (e) { setSosMessage(e instanceof Error ? e.message : "Could not acknowledge alert."); }
+  };
+
+  useEffect(() => {
+    if (screen !== "emergencyAlerts" || !token || user?.role === "SECURITY_GUARD") return;
+    loadEmergencyAlerts();
+    const poll = setInterval(loadEmergencyAlerts, 10000);
+    return () => clearInterval(poll);
+  }, [screen, token, user?.role]);
+
+  const firstName = user?.full_name?.trim()?.split(/\s+/)[0] || "there";
+  const greeting = deviceNow.getHours() < 12 ? "Good morning" : deviceNow.getHours() < 17 ? "Good afternoon" : "Good evening";
+  const currentOrUpcomingShifts = myShifts.filter((shift) => {
+    if (shift.shift_status?.toUpperCase() === "CANCELLED") return false;
+    const day = String(shift.shift_date).slice(0, 10);
+    const start = new Date(`${day}T${String(shift.start_time).slice(0, 8)}`);
+    const end = new Date(`${day}T${String(shift.end_time).slice(0, 8)}`);
+    if (end < start) end.setDate(end.getDate() + 1);
+    return end.getTime() >= Date.now() && shift.shift_status?.toUpperCase() !== "COMPLETED";
+  }).sort((a, b) => {
+    const aTime = new Date(`${String(a.shift_date).slice(0,10)}T${String(a.start_time).slice(0,8)}`).getTime();
+    const bTime = new Date(`${String(b.shift_date).slice(0,10)}T${String(b.start_time).slice(0,8)}`).getTime();
+    return aTime - bTime;
+  });
 
   const selectedAttendance = selectedShift
   ? attendanceByRota[selectedShift.rota_id]
@@ -443,7 +707,6 @@ const openClock = () => {
         onPress={() => navigate("notifications")}
       >
         <Icon name="notifications-outline" size={23} />
-        <View style={styles.notificationDot} />
       </TouchableOpacity>
     </View>
   );
@@ -662,7 +925,7 @@ const openClock = () => {
                 </TouchableOpacity>
               </View>
 
-              <TouchableOpacity style={styles.forgot}>
+              <TouchableOpacity style={styles.forgot} onPress={() => setError("For account security, password resets must be requested from your SecureForce system administrator.")}>
                 <Text style={styles.forgotText}>Forgot Password?</Text>
               </TouchableOpacity>
 
@@ -708,7 +971,7 @@ const openClock = () => {
           <View style={styles.greetingRow}>
             <View>
               <Text style={styles.greeting}>Hello, {firstName}!</Text>
-              <Text style={styles.muted}>Good morning</Text>
+              <Text style={styles.muted}>{greeting}</Text>
             </View>
             <TouchableOpacity onPress={() => navigate("notifications")}>
               <Icon name="notifications-outline" size={25} color={NAVY} />
@@ -729,9 +992,9 @@ const openClock = () => {
 
             <View style={styles.statsRow}>
               {[
-                ["1", "Shift Today"],
-                ["8.0", "Hours"],
-                ["0", "Pending Tasks"],
+                [String(myShifts.filter((shift) => shift.shift_status.toUpperCase() !== "CANCELLED").length), "Assigned Shifts"],
+                [myShifts.reduce((total, shift) => { const [sh, sm] = shift.start_time.split(":").map(Number); const [eh, em] = shift.end_time.split(":").map(Number); let mins = (eh * 60 + em) - (sh * 60 + sm); if (mins < 0) mins += 1440; return total + mins; }, 0) / 60 + "", "Scheduled Hours"],
+                [String(myShifts.filter((shift) => shift.shift_status.toUpperCase() === "SCHEDULED").length), "Scheduled"],
               ].map(([number, label]) => (
                 <View key={label} style={styles.stat}>
                   <Text style={styles.statNumber}>{number}</Text>
@@ -765,14 +1028,20 @@ const openClock = () => {
                 label: "Notifications",
                 target: "notifications" as Screen,
               },
+              {
+                icon: "alert-circle-outline",
+                label: "Emergency SOS",
+                target: "sos" as Screen,
+              },
             ].map((item) => (
               <TouchableOpacity
                 key={item.label}
                 style={styles.quickItem}
                 onPress={() => {
-  setLocationMessage("");
-  navigate("location");
-}}
+                  if (item.target === "location" || item.target === "clock") setLocationMessage("");
+                  if (item.target === "sos") setSosMessage("");
+                  navigate(item.target);
+                }}
               >
                 <View style={styles.quickIconCircle}>
                   <Icon name={item.icon} size={25} color={GREEN} />
@@ -794,36 +1063,11 @@ const openClock = () => {
   <ActivityIndicator size="large" color={BLUE} />
 ) : shiftsError ? (
   <Text style={styles.shiftInfo}>{shiftsError}</Text>
-) : myShifts.filter(
-    (shift) =>
-      shift.shift_status.toUpperCase() !== "CANCELLED"
-  ).length > 0 ? (
+ ) : currentOrUpcomingShifts.length > 0 ? (
   <ShiftCard
-    shift={
-      myShifts
-        .filter(
-          (shift) =>
-            shift.shift_status.toUpperCase() !== "CANCELLED"
-        )
-        .sort(
-          (a, b) =>
-            new Date(a.shift_date).getTime() -
-            new Date(b.shift_date).getTime()
-        )[0]
-    }
+    shift={currentOrUpcomingShifts[0]}
     onPress={() => {
-      const upcoming = myShifts
-        .filter(
-          (shift) =>
-            shift.shift_status.toUpperCase() !== "CANCELLED"
-        )
-        .sort(
-          (a, b) =>
-            new Date(a.shift_date).getTime() -
-            new Date(b.shift_date).getTime()
-        )[0];
-
-      setSelectedShift(upcoming);
+      setSelectedShift(currentOrUpcomingShifts[0]);
       navigate("details");
     }}
   />
@@ -1064,7 +1308,7 @@ if (screen === "details") {
 
             {clockedIn && (
               <Text style={styles.muted}>
-                Since 14:02 · May 20, 2024
+                Since {selectedAttendance?.check_in_time ? new Date(selectedAttendance.check_in_time).toLocaleString() : "check-in recorded"}
               </Text>
             )}
           </View>
@@ -1162,96 +1406,216 @@ if (screen === "details") {
     );
   }
 
-  // NOTIFICATIONS
+  // NOTIFICATIONS: do not display fabricated demo notifications.
   if (screen === "notifications") {
-    const notifications = [
-      {
-        icon: "calendar-outline",
-        title: "Shift Reminder",
-        body: "Your Evening Shift starts at 14:00 today.",
-        time: "10:00 AM",
-        category: "Unread",
-      },
-      {
-        icon: "notifications-outline",
-        title: "New Announcement",
-        body: "Team meeting on May 22 at 10:00 AM.",
-        time: "Yesterday",
-        category: "Unread",
-      },
-      {
-        icon: "calendar-outline",
-        title: "Schedule Update",
-        body: "Your schedule for May 25 has been updated.",
-        time: "May 18",
-        category: "Read",
-      },
-      {
-        icon: "settings-outline",
-        title: "System Notification",
-        body: "Please update your profile information.",
-        time: "May 15",
-        category: "Read",
-      },
-    ];
-
     return (
       <SafeAreaView style={styles.container}>
         <StatusBar style="dark" />
         <Header title="Notifications" />
-
         <ScrollView contentContainerStyle={styles.page}>
-          <View style={styles.tabs}>
-            {["All", "Unread", "Read"].map((tab) => (
-              <TouchableOpacity
-                key={tab}
-                style={[
-                  styles.tab,
-                  notificationsTab === tab && styles.activeTab,
-                ]}
-                onPress={() => setNotificationsTab(tab)}
-              >
-                <Text
-                  style={[
-                    styles.tabText,
-                    notificationsTab === tab && styles.activeTabText,
-                  ]}
-                >
-                  {tab}
-                </Text>
-              </TouchableOpacity>
-            ))}
+          <View style={styles.incidentPanel}>
+            <Icon name="notifications-outline" size={32} color={BLUE} />
+            <Text style={styles.cardTitle}>Live notifications</Text>
+            <Text style={styles.muted}>No live notification feed is configured for this account yet. Emergency alerts are available separately in the Emergency Alerts screen for supervisors and administrators.</Text>
           </View>
-
-          {notifications
-            .filter(
-              (item) =>
-                notificationsTab === "All" ||
-                item.category === notificationsTab
-            )
-            .map((item) => (
-              <View key={item.title} style={styles.notificationCard}>
-                <View style={styles.notificationIcon}>
-                  <Icon name={item.icon} size={22} color={GREEN} />
-                </View>
-
-                <View style={{ flex: 1 }}>
-                  <View style={styles.rowBetween}>
-                    <Text style={styles.cardTitle}>{item.title}</Text>
-                    <Text style={styles.notificationTime}>{item.time}</Text>
-                  </View>
-
-                  <Text style={styles.notificationBody}>
-                    {item.body}
-                  </Text>
-                </View>
-              </View>
-            ))}
         </ScrollView>
-
         <BottomNav />
       </SafeAreaView>
     );
+  }
+
+  // INCIDENT REPORTING
+  if (screen === "incidents") {
+    return (
+      <SafeAreaView style={styles.container}>
+        <StatusBar style="dark" />
+        <Header title="Incident Reports" back="more" />
+        <ScrollView contentContainerStyle={styles.page}>
+          <View style={styles.incidentPanel}>
+            <Text style={styles.cardTitle}>Submit an incident</Text>
+            <Text style={styles.muted}>Record a security, safety or site-related incident. GPS is attached when permission is available.</Text>
+            <Text style={styles.incidentFieldLabel}>Incident category</Text>
+            <View style={styles.incidentCategories}>
+              {["Security", "Safety", "Property Damage", "Medical", "Other"].map((category) => (
+                <TouchableOpacity key={category} onPress={() => setIncidentCategory(category)}
+                  style={[styles.incidentCategory, incidentCategory === category && styles.incidentCategoryActive]}>
+                  <Text style={[styles.incidentCategoryText, incidentCategory === category && styles.incidentCategoryTextActive]}>{category}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={styles.incidentFieldLabel}>What happened?</Text>
+            <TextInput
+              style={styles.incidentInput}
+              multiline
+              textAlignVertical="top"
+              placeholder="Describe what happened, where it happened and any immediate action taken..."
+              placeholderTextColor={MUTED}
+              value={incidentDescription}
+              onChangeText={setIncidentDescription}
+              maxLength={5000}
+            />
+            <Text style={styles.incidentHint}>{incidentDescription.length}/5000 characters (minimum 10)</Text>
+            {incidentMessage ? <Text style={styles.incidentMessage}>{incidentMessage}</Text> : null}
+            <PrimaryButton title={incidentBusy ? "SUBMITTING..." : "SUBMIT INCIDENT REPORT"} onPress={submitIncident} />
+            <Text style={styles.incidentHint}>If mobile data or Wi-Fi is unavailable, the report is saved locally and sync is retried when you reopen this screen or sign in again.</Text>
+          </View>
+          <View style={styles.sectionHeadingRow}>
+            <Text style={styles.sectionTitle}>Submitted reports</Text>
+            <TouchableOpacity onPress={loadIncidents}><Text style={styles.seeAll}>Refresh</Text></TouchableOpacity>
+          </View>
+          {incidentLoading ? <ActivityIndicator color={BLUE} /> : null}
+          {incidentRows.map((item) => (
+            <View key={String(item.incident_id)} style={styles.incidentReportCard}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.cardTitle}>{item.category}</Text>
+                <Text style={styles.incidentStatus}>{item.status}</Text>
+              </View>
+              <Text style={styles.notificationBody}>{item.description}</Text>
+              <Text style={styles.incidentHint}>{item.occurred_at ? new Date(item.occurred_at).toLocaleString() : ""}</Text>
+            </View>
+          ))}
+          {!incidentLoading && incidentRows.length === 0 ? <Text style={styles.muted}>No submitted reports found yet.</Text> : null}
+        </ScrollView>
+        <BottomNav />
+      </SafeAreaView>
+    );
+  }
+
+  // MY SALARY - private to the authenticated guard.
+  if (screen === "payroll") {
+    const money = (value: unknown) => `LKR ${Number(value || 0).toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="My Salary" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        {payrollError ? <View style={styles.incidentPanel}><Text style={styles.error}>{payrollError}</Text></View> : null}
+        {payrollLoading ? <ActivityIndicator color={BLUE} /> : null}
+        {myPayroll?.staff ? <View style={styles.incidentPanel}>
+          <Text style={styles.cardTitle}>{myPayroll.staff.full_name}</Text>
+          <Text style={styles.muted}>Employee No: {myPayroll.staff.employee_number}</Text>
+          <Text style={styles.sectionTitle}>Salary profile</Text>
+          {myPayroll.staff.monthly_basic_salary == null ? <Text style={styles.muted}>No salary profile has been configured for your account yet. Please contact payroll administration.</Text> : <>
+            <Text style={styles.cardTitle}>{money(myPayroll.staff.monthly_basic_salary)} / month</Text>
+            <Text style={styles.muted}>Shift allowance rate: {money(myPayroll.staff.shift_allowance_rate)} per shift</Text>
+            <Text style={styles.muted}>Overtime rate: {money(myPayroll.staff.overtime_hourly_rate)} per hour</Text>
+          </>}
+        </View> : null}
+        <Text style={styles.sectionTitle}>Payroll history</Text>
+        {(myPayroll?.payroll_history || []).map((item: any, index: number) => <View key={`${item.payroll_month}-${index}`} style={styles.incidentReportCard}>
+          <View style={styles.rowBetween}><Text style={styles.cardTitle}>{new Date(`${String(item.payroll_month).slice(0,7)}-01T00:00:00`).toLocaleDateString(undefined,{month:"long",year:"numeric"})}</Text><Text style={styles.incidentStatus}>{item.payroll_status}</Text></View>
+          <Text style={styles.muted}>Basic salary: {money(item.basic_salary)}</Text>
+          <Text style={styles.muted}>Allowances: {money(Number(item.shift_allowance)+Number(item.overtime_pay)+Number(item.other_allowances))}</Text>
+          <Text style={styles.muted}>Deductions: {money(item.deductions)}</Text>
+          <Text style={styles.cardTitle}>Net pay: {money(item.net_pay)}</Text>
+        </View>)}
+        {!payrollLoading && myPayroll && (myPayroll.payroll_history || []).length === 0 ? <Text style={styles.muted}>No payroll runs have been recorded for your account yet.</Text> : null}
+        <PrimaryButton title="REFRESH SALARY INFORMATION" onPress={loadMyPayroll} />
+        <Text style={styles.incidentHint}>Only approved/recorded payroll data is shown here. A draft payroll run is not proof of payment.</Text>
+      </ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  // MY PROFILE - loaded from authenticated backend account.
+  if (screen === "profile") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="My Profile" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={styles.incidentPanel}>
+          {profileMessage ? <Text style={styles.error}>{profileMessage}</Text> : null}
+          {!profileData ? <ActivityIndicator color={BLUE} /> : <>
+            <Text style={styles.cardTitle}>{profileData.full_name}</Text>
+            <Text style={styles.muted}>Email: {profileData.email}</Text>
+            <Text style={styles.muted}>Role: {profileData.role}</Text>
+            <Text style={styles.muted}>Account: {profileData.is_active ? "Active" : "Inactive"}</Text>
+            <Text style={styles.muted}>Created: {profileData.created_at ? new Date(profileData.created_at).toLocaleDateString() : "Not available"}</Text>
+          </>}
+          <PrimaryButton title="REFRESH PROFILE" onPress={loadProfile} />
+        </View>
+      </ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  // SETTINGS - real server connectivity and device permission checks.
+  if (screen === "settings") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="Settings" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={styles.incidentPanel}>
+          <Text style={styles.cardTitle}>Connection</Text>
+          <Text style={styles.muted}>API server: {API_URL}</Text>
+          <Text style={styles.muted}>Status: {serverStatus}</Text>
+          <PrimaryButton title="TEST SERVER CONNECTION" onPress={checkServer} />
+          <Text style={styles.cardTitle}>Location permission</Text>
+          <PrimaryButton title="CHECK LOCATION PERMISSION" color={DARK_BLUE} onPress={async () => {
+            const permission = await Location.getForegroundPermissionsAsync();
+            setSettingsMessage(permission.granted ? "Location permission is enabled." : "Location permission is not enabled. Use the phone's app settings to allow location access.");
+          }} />
+          {settingsMessage ? <Text style={styles.incidentMessage}>{settingsMessage}</Text> : null}
+          <Text style={styles.incidentHint}>System-wide settings such as organisation details are managed by authorised administrators in the web application.</Text>
+        </View>
+      </ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  // HELP & SUPPORT - support requests are stored by the backend.
+  if (screen === "support") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="Help & Support" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={styles.incidentPanel}>
+          <Text style={styles.cardTitle}>Contact SecureForce support</Text>
+          <Text style={styles.muted}>Describe the issue and submit a support request. Your account details will be attached automatically.</Text>
+          <Text style={styles.incidentFieldLabel}>Subject</Text>
+          <TextInput style={styles.incidentInput} value={supportSubject} onChangeText={setSupportSubject} placeholder="e.g. Unable to check in" placeholderTextColor={MUTED} maxLength={120} />
+          <Text style={styles.incidentFieldLabel}>Message</Text>
+          <TextInput style={[styles.incidentInput, { minHeight: 130 }]} multiline textAlignVertical="top" value={supportMessage} onChangeText={setSupportMessage} placeholder="Explain the problem..." placeholderTextColor={MUTED} maxLength={3000} />
+          {supportFeedback ? <Text style={styles.incidentMessage}>{supportFeedback}</Text> : null}
+          <PrimaryButton title={supportBusy ? "SENDING..." : "SUBMIT SUPPORT REQUEST"} onPress={submitSupportRequest} />
+        </View>
+      </ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  // ABOUT - product information, not fabricated operational records.
+  if (screen === "about") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="About SecureForce" back="more" />
+      <ScrollView contentContainerStyle={styles.page}><View style={styles.incidentPanel}>
+        <Icon name="shield-checkmark" size={42} color={BLUE} />
+        <Text style={styles.cardTitle}>SecureForce</Text>
+        <Text style={styles.muted}>Staff and Rota Automation System for SST Security Service.</Text>
+        <Text style={styles.muted}>SecureForce supports staff scheduling, GPS-assisted attendance, incident reporting and emergency alert workflows.</Text>
+        <Text style={styles.muted}>Version: 1.0.0</Text>
+      </View></ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  // GUARD SOS / SUPERVISOR EMERGENCY ALERTS.
+  if (screen === "sos") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="Emergency SOS" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <View style={[styles.incidentPanel, { borderColor: "#FCA5A5", borderWidth: 1 }]}>
+          <Text style={[styles.cardTitle, { color: "#B91C1C" }]}>Request immediate backup</Text>
+          <Text style={styles.muted}>Use only for urgent threats such as gunfire, assault, intrusion or a serious medical emergency. If safe, move to cover and contact local emergency services as well.</Text>
+          <Text style={styles.incidentFieldLabel}>Emergency type</Text>
+          { ["Immediate danger", "Gunfire / weapon threat", "Assault / physical attack", "Medical emergency", "Other urgent threat"].map((v) => <TouchableOpacity key={v} onPress={() => setSosType(v)} style={[styles.incidentCategory, sosType === v && { backgroundColor: "#FEE2E2", borderColor: "#DC2626" }]}><Text style={styles.incidentCategoryText}>{sosType === v ? "✓ " : ""}{v}</Text></TouchableOpacity>)}
+          <Text style={styles.incidentFieldLabel}>Additional details (optional)</Text>
+          <TextInput style={styles.incidentInput} value={sosDetails} onChangeText={setSosDetails} placeholder="Brief details, if safe to type..." placeholderTextColor={MUTED} multiline maxLength={1000} />
+          <Text style={styles.incidentHint}>Your account identity, current time and GPS location (if available) will be sent. Do not delay seeking safety to fill this in.</Text>
+          {sosMessage ? <Text style={styles.incidentMessage}>{sosMessage}</Text> : null}
+          <PrimaryButton title={sosBusy ? "SENDING ALERT..." : "SEND EMERGENCY SOS"} color="#B91C1C" icon="alert-circle" onPress={confirmSOS} />
+          <PrimaryButton title="VIEW MY ALERT STATUS" color={DARK_BLUE} onPress={loadEmergencyAlerts} />
+          {sosRows.map((a) => <View key={String(a.alert_id)} style={styles.incidentReportCard}><Text style={styles.cardTitle}>Alert #{a.alert_id} · {a.status}</Text><Text style={styles.muted}>{a.alert_type} · {new Date(a.created_at).toLocaleString()}</Text>{a.acknowledged_at ? <Text style={styles.incidentMessage}>Acknowledged at {new Date(a.acknowledged_at).toLocaleString()}</Text> : <Text style={styles.incidentHint}>Awaiting supervisor acknowledgement.</Text>}</View>)}
+        </View>
+      </ScrollView><BottomNav /></SafeAreaView>;
+  }
+
+  if (screen === "emergencyAlerts") {
+    return <SafeAreaView style={styles.container}><StatusBar style="dark" /><Header title="Emergency Alerts" back="more" />
+      <ScrollView contentContainerStyle={styles.page}>
+        <Text style={styles.muted}>This screen refreshes every 10 seconds while open. Keep it open during duty. Push notifications are not configured yet.</Text>
+        <PrimaryButton title="REFRESH ALERTS" onPress={loadEmergencyAlerts} />
+        {sosMessage ? <Text style={styles.error}>{sosMessage}</Text> : null}
+        {sosLoading ? <ActivityIndicator color={BLUE} /> : null}
+        {sosRows.map((a) => <View key={String(a.alert_id)} style={styles.incidentReportCard}>
+          <Text style={[styles.cardTitle, { color: a.status === "ACKNOWLEDGED" ? "#166534" : "#B91C1C" }]}>SOS #{a.alert_id} · {a.status}</Text>
+          <Text style={styles.notificationBody}>{a.guard_name} · {a.alert_type}</Text>
+          <Text style={styles.muted}>{a.site_location || "Site not supplied"} · {new Date(a.created_at).toLocaleString()}</Text>
+          {a.details ? <Text style={styles.notificationBody}>{a.details}</Text> : null}
+          {a.latitude != null && a.longitude != null ? <Text style={styles.incidentHint}>GPS: {a.latitude}, {a.longitude}</Text> : <Text style={styles.incidentHint}>GPS unavailable</Text>}
+          {a.status !== "ACKNOWLEDGED" ? <PrimaryButton title="ACKNOWLEDGE ALERT" color={DARK_BLUE} onPress={() => acknowledgeSOS(a.alert_id)} /> : <Text style={styles.incidentMessage}>Acknowledged by {a.acknowledged_by || "supervisor"}</Text>}
+        </View>)}
+        {!sosLoading && sosRows.length === 0 ? <Text style={styles.muted}>No emergency alerts recorded.</Text> : null}
+      </ScrollView><BottomNav /></SafeAreaView>;
   }
 
   // MORE
@@ -1270,14 +1634,26 @@ if (screen === "details") {
           <Text style={styles.roleBadge}>{user.role}</Text>
         </View>
 
-        {[
-          ["person-outline", "My Profile"],
-          ["settings-outline", "Settings"],
-          ["help-circle-outline", "Help & Support"],
-          ["information-circle-outline", "About SecureForce"],
-        ].map(([icon, label]) => (
-          <TouchableOpacity key={label} style={styles.moreItem}>
-            <Icon name={icon} size={21} color={GREEN} />
+        {([
+          ...(user?.role === "SECURITY_GUARD" ? [["wallet-outline", "My Salary", "payroll"] as [string, string, Screen]] : []),
+          ["alert-circle-outline", "Incident Reports", "incidents"],
+          ["alert-circle-outline", user?.role === "SECURITY_GUARD" ? "Emergency SOS" : "Emergency Alerts", user?.role === "SECURITY_GUARD" ? "sos" : "emergencyAlerts"],
+          ["person-outline", "My Profile", "profile"],
+          ["settings-outline", "Settings", "settings"],
+          ["help-circle-outline", "Help & Support", "support"],
+          ["information-circle-outline", "About SecureForce", "about"],
+        ] as [string, string, Screen][]).map(([icon, label, target]) => (
+          <TouchableOpacity key={label} style={styles.moreItem} onPress={() => {
+            if (target === "incidents") { setIncidentMessage(""); setIncidentRows([]); navigate("incidents"); loadIncidents(); }
+            else if (target === "payroll") { setMyPayroll(null); navigate("payroll"); loadMyPayroll(); }
+            else if (target === "profile") { setProfileData(null); navigate("profile"); loadProfile(); }
+            else if (target === "settings") { setSettingsMessage(""); setServerStatus("Not checked"); navigate("settings"); }
+            else if (target === "support") { setSupportFeedback(""); navigate("support"); }
+            else if (target === "emergencyAlerts") { setSosMessage(""); navigate("emergencyAlerts"); loadEmergencyAlerts(); }
+            else if (target === "sos") { setSosMessage(""); navigate("sos"); loadEmergencyAlerts(); }
+            else navigate("about");
+          }}>
+            <Icon name={icon} size={21} color={target === "sos" || target === "emergencyAlerts" ? "#B91C1C" : GREEN} />
             <Text style={styles.moreLabel}>{label}</Text>
             <Icon name="chevron-forward" size={19} color={MUTED} />
           </TouchableOpacity>
@@ -2017,4 +2393,16 @@ const styles = StyleSheet.create({
     fontWeight: "bold",
     fontSize: 12,
   },
+  incidentPanel: { backgroundColor: "#FFFFFF", borderRadius: 14, padding: 16, marginBottom: 20, gap: 10 },
+  incidentFieldLabel: { color: NAVY, fontWeight: "700", fontSize: 13, marginTop: 8 },
+  incidentCategories: { flexDirection: "row", flexWrap: "wrap", gap: 7 },
+  incidentCategory: { borderWidth: 1, borderColor: BORDER, borderRadius: 18, paddingVertical: 8, paddingHorizontal: 11 },
+  incidentCategoryActive: { backgroundColor: LIGHT_BLUE, borderColor: BLUE },
+  incidentCategoryText: { color: NAVY, fontSize: 11 },
+  incidentCategoryTextActive: { color: BLUE, fontWeight: "700" },
+  incidentInput: { minHeight: 125, borderWidth: 1, borderColor: BORDER, borderRadius: 10, padding: 12, color: NAVY, fontSize: 13 },
+  incidentHint: { color: MUTED, fontSize: 10, lineHeight: 15 },
+  incidentMessage: { color: BLUE, fontSize: 12, lineHeight: 18 },
+  incidentReportCard: { backgroundColor: "#FFFFFF", padding: 14, borderRadius: 11, marginBottom: 10, gap: 8 },
+  incidentStatus: { color: BLUE, fontSize: 10, fontWeight: "700" },
 });
