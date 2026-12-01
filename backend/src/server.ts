@@ -62,12 +62,16 @@ app.get("/api/db-test", async (_req, res) => {
       time: result.rows[0].current_time,
     });
   } catch (error) {
-    console.error("Database connection failed:", error);
-    res.status(500).json({
-      status: "Error",
-      message: "Database connection failed. Check server logs.",
-    });
-  }
+  const detail =
+    error instanceof Error ? error.message : String(error);
+
+  console.error("Database connection failed:", detail);
+
+  res.status(500).json({
+    status: "Error",
+    message: detail,
+  });
+}
 });
 
 // Test authenticated access
