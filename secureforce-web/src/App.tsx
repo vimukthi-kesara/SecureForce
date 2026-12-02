@@ -14,12 +14,13 @@ import LocationPicker from "./components/LocationPicker";
 const API_URL = "https://secureforce-1w63.netlify.app";
 
 type Page =
-  | "Dashboard" | "Staff" | "Rota Management"
+  | "Dashboard" | "Staff" | "Users" | "Rota Management"
   | "Schedules" | "Payroll" | "Reports"
   | "Notifications" | "Settings" | "Emergency Alerts";
 
 type Staff = {
   id: string;
+  userId: number | null;
   employeeNumber: string;
   name: string;
   phone: string;
@@ -45,6 +46,7 @@ type RotaShift = {
 
 type ApiStaff = {
   staff_id: number;
+  user_id: number | null;
   employee_number: string;
   full_name: string;
   phone: string | null;
@@ -56,6 +58,7 @@ type ApiStaff = {
 function mapApiStaff(person: ApiStaff): Staff {
   return {
     id: String(person.staff_id),
+    userId: person.user_id ?? null,
     employeeNumber: person.employee_number,
     name: person.full_name,
     phone: person.phone || "",
@@ -71,6 +74,7 @@ function mapApiStaff(person: ApiStaff): Staff {
 const navItems = [
   { name: "Dashboard", icon: LayoutDashboard },
   { name: "Staff", icon: Users },
+  { name: "Users", icon: Users },
   { name: "Rota Management", icon: CalendarDays },
   { name: "Schedules", icon: CalendarRange },
   { name: "Payroll", icon: Wallet },
@@ -118,6 +122,29 @@ function App() {
     email: "",
     address: "",
   });
+
+  // User management state
+type UserAccount = {
+  user_id: number;
+  full_name: string;
+  email: string;
+  role: string;
+  is_active: boolean;
+  created_at: string;
+};
+
+const [users, setUsers] = useState<UserAccount[]>([]);
+const [usersLoading, setUsersLoading] = useState(false);
+const [usersSaving, setUsersSaving] = useState(false);
+const [usersError, setUsersError] = useState("");
+const [usersSuccess, setUsersSuccess] = useState("");
+
+const [newAccount, setNewAccount] = useState({
+  staff_id: "",
+  password: "",
+  role: "SECURITY_GUARD",
+});
+
   // Rota management state
   const [rota, setRota] = useState<RotaShift[]>([]);
   
@@ -202,7 +229,13 @@ const scheduleRows = Array.from(
 
   // Load staff records from the backend
   useEffect(() => {
-    if (!loggedIn || (page !== "Staff" && page !== "Rota Management" && page !== "Dashboard")) return;
+    if (
+  !loggedIn ||
+  (page !== "Staff" &&
+    page !== "Users" &&
+    page !== "Rota Management" &&
+    page !== "Dashboard")
+) return;
 
     const controller = new AbortController();
 
@@ -258,6 +291,52 @@ const scheduleRows = Array.from(
 
     return () => controller.abort();
   }, [loggedIn, page]);
+
+  // Load user accounts when User Management is opened
+useEffect(() => {
+  if (!loggedIn || page !== "Users") return;
+
+  async function loadUsers() {
+    setUsersLoading(true);
+    setUsersError("");
+
+    const token =
+      localStorage.getItem("secureforce_token") ||
+      sessionStorage.getItem("secureforce_token");
+
+    if (!token) {
+      setUsersError("Please log in again.");
+      setUsersLoading(false);
+      return;
+    }
+
+    try {
+      const response = await fetch(`${API_URL}/api/users`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load user accounts.");
+      }
+
+      setUsers(data.users || []);
+    } catch (error) {
+      setUsersError(
+        error instanceof Error
+          ? error.message
+          : "Unable to load user accounts."
+      );
+    } finally {
+      setUsersLoading(false);
+    }
+  }
+
+  loadUsers();
+}, [loggedIn, page]);
 
   useEffect(() => {
   if (
@@ -782,6 +861,137 @@ async function cancelRota(rotaId: number) {
     }
   }
 
+  // Create a login account for an existing staff member
+async function createUser(e: React.FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+  setUsersError("");
+  setUsersSuccess("");
+  setUsersSaving(true);
+
+  const token =
+    localStorage.getItem("secureforce_token") ||
+    sessionStorage.getItem("secureforce_token");
+
+  if (!token) {
+    setUsersError("Please log in again.");
+    setUsersSaving(false);
+    return;
+  }
+
+  try {
+    const response = await fetch(`${API_URL}/api/users`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...newAccount,
+        staff_id: Number(newAccount.staff_id),
+      }),
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.message || "Unable to create user account.");
+    }
+
+    setUsersSuccess("User account created successfully.");
+
+    setNewAccount({
+      staff_id: "",
+      password: "",
+      role: "SECURITY_GUARD",
+    });
+
+    const [usersResponse, staffResponse] = await Promise.all([
+      fetch(`${API_URL}/api/users`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      fetch(`${API_URL}/api/staff`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+    ]);
+
+    const usersData = await usersResponse.json();
+    const staffData = await staffResponse.json();
+
+    if (usersResponse.ok) setUsers(usersData.users || []);
+
+    if (staffResponse.ok && Array.isArray(staffData.staff)) {
+      setStaff(staffData.staff.map((person: ApiStaff) => mapApiStaff(person)));
+    }
+  } catch (error) {
+    setUsersError(
+      error instanceof Error
+        ? error.message
+        : "Unable to create user account."
+    );
+  } finally {
+    setUsersSaving(false);
+  }
+}
+
+// Activate or deactivate a user account
+async function toggleUserStatus(user: UserAccount) {
+  const newStatus = !user.is_active;
+
+  const confirmed = window.confirm(
+    `Are you sure you want to ${newStatus ? "activate" : "deactivate"} ${user.full_name}?`
+  );
+
+  if (!confirmed) return;
+
+  setUsersError("");
+  setUsersSuccess("");
+
+  const token =
+    localStorage.getItem("secureforce_token") ||
+    sessionStorage.getItem("secureforce_token");
+
+  if (!token) {
+    setUsersError("Please log in again.");
+    return;
+  }
+
+  try {
+    const response = await fetch(
+      `${API_URL}/api/users/${user.user_id}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ is_active: newStatus }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.message || "Unable to update user account.");
+    }
+
+    setUsers(current =>
+      current.map(item =>
+        item.user_id === user.user_id
+          ? { ...item, is_active: newStatus }
+          : item
+      )
+    );
+
+    setUsersSuccess("User account status updated successfully.");
+  } catch (error) {
+    setUsersError(
+      error instanceof Error
+        ? error.message
+        : "Unable to update user account."
+    );
+  }
+}
+
   // Search staff
   const filteredStaff = staff.filter(person =>
     `${person.employeeNumber} ${person.name} ${person.phone} ${person.email}`
@@ -1073,6 +1283,154 @@ async function cancelRota(rotaId: number) {
                     )}
                   </tbody>
                 </table>
+              </div>
+            </section>
+          )}
+
+                    {/* USER MANAGEMENT */}
+          {page === "Users" && (
+            <section>
+              <div className="page-heading">
+                <h1>User Management</h1>
+              </div>
+
+              <div className="table-card">
+                <h3>Create User Account</h3>
+                <p>
+                  Create login accounts for existing active staff members.
+                </p>
+
+                <form onSubmit={createUser} className="settings-card">
+                  <label>Select Staff Member</label>
+
+                  <select
+                    required
+                    value={newAccount.staff_id}
+                    onChange={e =>
+                      setNewAccount({
+                        ...newAccount,
+                        staff_id: e.target.value,
+                      })
+                    }
+                  >
+                    <option value="">Select eligible staff</option>
+
+                    {staff
+                      .filter(
+                        person =>
+                          person.status === "Active" &&
+                          !person.userId &&
+                          person.email.trim() !== ""
+                      )
+                      .map(person => (
+                        <option key={person.id} value={person.id}>
+                          {person.name} ({person.email})
+                        </option>
+                      ))}
+                  </select>
+
+                  <label>Account Role</label>
+
+                  <select
+                    value={newAccount.role}
+                    onChange={e =>
+                      setNewAccount({
+                        ...newAccount,
+                        role: e.target.value,
+                      })
+                    }
+                  >
+                    <option value="SECURITY_GUARD">Security Guard</option>
+                    <option value="SITE_SUPERVISOR">Site Supervisor</option>
+                  </select>
+
+                  <label>Temporary Password</label>
+
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newAccount.password}
+                    onChange={e =>
+                      setNewAccount({
+                        ...newAccount,
+                        password: e.target.value,
+                      })
+                    }
+                    placeholder="Minimum 8 characters"
+                  />
+
+                  <button
+                    type="submit"
+                    className="primary-button"
+                    disabled={usersSaving}
+                  >
+                    {usersSaving ? "CREATING..." : "Create User Account"}
+                  </button>
+                </form>
+              </div>
+
+              {usersError && (
+                <div className="error-message">{usersError}</div>
+              )}
+
+              {usersSuccess && (
+                <div className="success-message">{usersSuccess}</div>
+              )}
+
+              <div className="table-card">
+                <h3 className="table-title">Existing User Accounts</h3>
+
+                {usersLoading ? (
+                  <p>Loading user accounts...</p>
+                ) : users.length === 0 ? (
+                  <p>No user accounts found.</p>
+                ) : (
+                  <div className="table-responsive">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Name</th>
+                          <th>Email</th>
+                          <th>Role</th>
+                          <th>Status</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+
+                      <tbody>
+                        {users.map(user => (
+                          <tr key={user.user_id}>
+                            <td className="name-cell">{user.full_name}</td>
+                            <td>{user.email}</td>
+                            <td>{user.role.replaceAll("_", " ")}</td>
+                            <td>
+                              <span
+                                className={`status ${
+                                  user.is_active ? "active" : "inactive"
+                                }`}
+                              >
+                                {user.is_active ? "Active" : "Inactive"}
+                              </span>
+                            </td>
+                            <td>
+                              {user.role === "SYSTEM_ADMIN" ? (
+                                <span>Administrator</span>
+                              ) : (
+                                <button
+                                  className="outline-button"
+                                  onClick={() => toggleUserStatus(user)}
+                                >
+                                  {user.is_active ? "Deactivate" : "Activate"}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </section>
           )}
