@@ -11,7 +11,7 @@ import {
 import "./App.css";
 import LocationPicker from "./components/LocationPicker";
 
-const API_URL = "http://localhost:5000";
+const API_URL = "https://secureforce-1w63.netlify.app";
 
 type Page =
   | "Dashboard" | "Staff" | "Rota Management"

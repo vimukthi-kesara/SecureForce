@@ -19,7 +19,7 @@ import * as Location from "expo-location";
 import * as SQLite from "expo-sqlite";
 
 // Change this to your laptop IPv4 address when switching between USB tethering and Wi-Fi.
-const API_URL = "http://10.120.81.91:5000";
+const API_URL = "https://secureforce-1w63.netlify.app";
 const incidentDbPromise = SQLite.openDatabaseAsync("secureforce_incidents.db");
 
 function makeReportId() {
