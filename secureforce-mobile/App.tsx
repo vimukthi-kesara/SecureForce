@@ -17,10 +17,14 @@ import {
 } from "react-native";
 import * as Location from "expo-location";
 import * as SQLite from "expo-sqlite";
+import * as Network from "expo-network";
 
 // Change this to your laptop IPv4 address when switching between USB tethering and Wi-Fi.
 const API_URL = "https://secureforce-1w63.netlify.app";
 const incidentDbPromise = SQLite.openDatabaseAsync("secureforce_incidents.db");
+const attendanceDbPromise = SQLite.openDatabaseAsync(
+  "secureforce_attendance.db"
+);
 
 function makeReportId() {
   return `sf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -109,6 +113,8 @@ export default function App() {
   const [attendanceByRota, setAttendanceByRota] = useState<
   Record<number, ApiAttendance>
 >({});
+  const [pendingAttendanceByRota, setPendingAttendanceByRota] =
+  useState<Record<number, "check-in" | "check-out">>({});
   const [attendanceBusy, setAttendanceBusy] = useState(false);
   const [locationMessage, setLocationMessage] = useState("");
   const [notificationsTab, setNotificationsTab] = useState("All");
@@ -264,6 +270,170 @@ export default function App() {
     };
     syncPendingIncidents();
   }, [token, screen]);
+
+
+  
+  useEffect(() => {
+    if (!token) return;
+
+    let active = true;
+    let syncing = false;
+
+    const refreshPendingStatus = async (db: SQLite.SQLiteDatabase) => {
+      const rows = await db.getAllAsync<any>(
+        `SELECT rota_id, action FROM pending_attendance
+         ORDER BY captured_at ASC`
+      );
+
+      if (!active) return;
+
+      const pendingMap: Record<number, "check-in" | "check-out"> = {};
+
+      for (const row of rows) {
+        pendingMap[Number(row.rota_id)] = row.action;
+      }
+
+      setPendingAttendanceByRota(pendingMap);
+    };
+
+    const refreshServerAttendance = async () => {
+      const response = await fetch(`${API_URL}/api/attendance`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+      });
+
+      if (!response.ok || !active) return;
+
+      const data = await response.json();
+      const records = Array.isArray(data.attendance)
+        ? data.attendance
+        : [];
+
+      const attendanceMap: Record<number, ApiAttendance> = {};
+
+      for (const record of records) {
+        attendanceMap[record.rota_id] = record;
+      }
+
+      if (active) setAttendanceByRota(attendanceMap);
+    };
+
+    const syncPendingAttendance = async () => {
+      if (syncing || !active) return;
+      syncing = true;
+
+      try {
+        const db = await attendanceDbPromise;
+
+        await db.execAsync(`
+          CREATE TABLE IF NOT EXISTS pending_attendance (
+            event_id TEXT PRIMARY KEY NOT NULL,
+            rota_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            latitude REAL,
+            longitude REAL
+          );
+        `);
+
+        // Restore locally pending attendance after app restart.
+        await refreshPendingStatus(db);
+
+        const network = await Network.getNetworkStateAsync();
+
+        if (
+          !network.isConnected ||
+          network.isInternetReachable === false
+        ) {
+          return;
+        }
+
+        let syncedAny = false;
+
+        while (active) {
+          const pending = await db.getFirstAsync<any>(
+            `SELECT * FROM pending_attendance
+             ORDER BY captured_at ASC
+             LIMIT 1`
+          );
+
+          if (!pending || !active) break;
+
+          const response = await fetch(
+            `${API_URL}/api/attendance/sync`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ events: [pending] }),
+            }
+          );
+
+          if (!response.ok) break;
+
+          const data = await response.json();
+          const result = Array.isArray(data.results)
+            ? data.results[0]
+            : null;
+
+          if (
+            !result ||
+            result.event_id !== pending.event_id ||
+            (result.status !== "success" &&
+              result.status !== "duplicate")
+          ) {
+            console.log(
+              "Attendance sync stopped. The pending event needs review.",
+              result
+            );
+            break;
+          }
+
+          await db.runAsync(
+            "DELETE FROM pending_attendance WHERE event_id = ?",
+            [pending.event_id]
+          );
+
+          syncedAny = true;
+
+          // Update local status using the remaining queued events.
+          await refreshPendingStatus(db);
+        }
+
+        if (syncedAny && active) {
+          await refreshServerAttendance();
+        }
+
+        console.log("Attendance sync completed.");
+      } catch (syncError) {
+        console.log(
+          "Attendance will sync when connection returns.",
+          syncError
+        );
+      } finally {
+        syncing = false;
+      }
+    };
+
+    syncPendingAttendance();
+
+    const subscription = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) {
+        syncPendingAttendance();
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, [token, screen]);
+
+
 
   const loadIncidents = async () => {
     if (!token) return;
@@ -473,10 +643,17 @@ export default function App() {
   ? attendanceByRota[selectedShift.rota_id]
   : undefined;
 
-const clockedIn = Boolean(
-  selectedAttendance?.check_in_time &&
-  !selectedAttendance?.check_out_time
-);
+const pendingAction = selectedShift
+  ? pendingAttendanceByRota[selectedShift.rota_id]
+  : undefined;
+
+const clockedIn =
+  pendingAction !== undefined
+    ? pendingAction === "check-in"
+    : Boolean(
+        selectedAttendance?.check_in_time &&
+        !selectedAttendance?.check_out_time
+      );
 
   const handleLogin = async () => {
     setError("");
@@ -528,108 +705,210 @@ const clockedIn = Boolean(
 
   const navigate = (next: Screen) => setScreen(next);
 
+  
   const completeLocation = async () => {
-  if (!selectedShift) {
-    setLocationMessage("Please select an assigned shift first.");
-    return;
-  }
+    if (!selectedShift) {
+      setLocationMessage("Please select an assigned shift first.");
+      return;
+    }
 
-  if (selectedShift.shift_status.toUpperCase() === "CANCELLED") {
-    setLocationMessage("This shift has been cancelled.");
-    return;
-  }
+    if (selectedShift.shift_status.toUpperCase() === "CANCELLED") {
+      setLocationMessage("This shift has been cancelled.");
+      return;
+    }
 
-  if (
-    !clockedIn &&
-    (selectedShift.site_latitude == null ||
-      selectedShift.site_longitude == null)
-  ) {
-    setLocationMessage(
-      "Duty-site GPS coordinates are missing. Please contact your supervisor."
-    );
-    return;
-  }
-
-  try {
-    setAttendanceBusy(true);
-    setLocationMessage("Requesting your current GPS location...");
-
-    const permission =
-      await Location.requestForegroundPermissionsAsync();
-
-    if (permission.status !== "granted") {
+    if (
+      !clockedIn &&
+      (selectedShift.site_latitude == null ||
+        selectedShift.site_longitude == null)
+    ) {
       setLocationMessage(
-        "Location permission is required to record attendance. Please enable it in your phone settings."
+        "Duty-site GPS coordinates are missing. Please contact your supervisor."
       );
       return;
     }
 
-    const position = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.High,
-    });
+    try {
+      setAttendanceBusy(true);
+      setLocationMessage("Requesting your current GPS location...");
 
-    const { latitude, longitude } = position.coords;
+      const permission =
+        await Location.requestForegroundPermissionsAsync();
 
-    const action = clockedIn ? "check-out" : "check-in";
-
-    const response = await fetch(
-      `${API_URL}/api/attendance/${selectedShift.rota_id}/${action}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          latitude,
-          longitude,
-        }),
+      if (permission.status !== "granted") {
+        setLocationMessage(
+          "Location permission is required to record attendance. Please enable it in your phone settings."
+        );
+        return;
       }
-    );
 
-    const data = await response.json();
+      const position = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
 
-    if (!response.ok) {
-  let errorMessage =
-    data.message || "Attendance could not be recorded.";
+      const { latitude, longitude } = position.coords;
+      const action = clockedIn ? "check-out" : "check-in";
 
-  if (
-    action === "check-in" &&
-    data.distance !== undefined &&
-    data.allowed_radius !== undefined
-  ) {
-    errorMessage +=
-      `\n\nYour distance: ${data.distance} metres` +
-      `\nPermitted radius: ${data.allowed_radius} metres`;
-  }
+      const event = {
+        event_id: makeReportId(),
+        rota_id: selectedShift.rota_id,
+        action,
+        captured_at: new Date().toISOString(),
+        latitude,
+        longitude,
+      };
 
-  throw new Error(errorMessage);
+      const db = await attendanceDbPromise;
+
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS pending_attendance (
+          event_id TEXT PRIMARY KEY NOT NULL,
+          rota_id INTEGER NOT NULL,
+          action TEXT NOT NULL,
+          captured_at TEXT NOT NULL,
+          latitude REAL,
+          longitude REAL
+        );
+      `);
+
+      const queueAttendance = async () => {
+        await db.runAsync(
+          `INSERT OR IGNORE INTO pending_attendance
+           (event_id, rota_id, action, captured_at, latitude, longitude)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            event.event_id,
+            event.rota_id,
+            event.action,
+            event.captured_at,
+            event.latitude,
+            event.longitude,
+          ]
+        );
+
+        setLocationMessage(
+          `Your ${action} has been saved on this phone and is waiting to sync. It is not yet confirmed by the server.`
+        );
+        setScreen("dashboard");
+      };
+
+      setPendingAttendanceByRota((previous) => ({
+  ...previous,
+  [event.rota_id]: action,
+}));
+
+      const existingPending = await db.getFirstAsync<{ event_id: string }>(
+  `SELECT event_id FROM pending_attendance
+   ORDER BY captured_at ASC
+   LIMIT 1`
+);
+
+if (existingPending) {
+  await queueAttendance();
+  return;
 }
+const network = await Network.getNetworkStateAsync();
 
-    if (data.attendance) {
-      setAttendanceByRota((current) => ({
-        ...current,
-        [selectedShift.rota_id]: data.attendance,
-      }));
+      if (
+        !network.isConnected ||
+        network.isInternetReachable === false
+      ) {
+        await queueAttendance();
+        return;
+      }
+
+      let response: Response;
+
+      try {
+        response = await fetch(
+          `${API_URL}/api/attendance/sync`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ events: [event] }),
+          }
+        );
+      } catch (networkError) {
+        if (networkError instanceof TypeError) {
+          await queueAttendance();
+          return;
+        }
+        throw networkError;
+      }
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Attendance could not be synced."
+        );
+      }
+
+      const result = Array.isArray(data.results)
+        ? data.results.find(
+            (item: any) => item.event_id === event.event_id
+          )
+        : null;
+
+      if (
+        !result ||
+        (result.status !== "success" &&
+          result.status !== "duplicate")
+      ) {
+        throw new Error(
+          result?.message || "The server did not confirm your attendance."
+        );
+      }
+
+      // Refresh attendance records after server confirmation.
+      const attendanceResponse = await fetch(
+        `${API_URL}/api/attendance`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+        }
+      );
+
+      if (attendanceResponse.ok) {
+        const attendanceData = await attendanceResponse.json();
+        const records = Array.isArray(attendanceData.attendance)
+          ? attendanceData.attendance
+          : [];
+
+        const attendanceMap: Record<number, ApiAttendance> = {};
+
+        for (const record of records) {
+          attendanceMap[record.rota_id] = record;
+        }
+
+        setAttendanceByRota(attendanceMap);
+      }
+
+      setLocationMessage(
+        result.status === "duplicate"
+          ? "This attendance event was already recorded by the server."
+          : action === "check-in"
+            ? "Your check-in was recorded successfully."
+            : "Your check-out was recorded successfully."
+      );
+
+      setScreen("dashboard");
+    } catch (error) {
+      setLocationMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to retrieve your location or record attendance."
+      );
+    } finally {
+      setAttendanceBusy(false);
     }
+  };
 
-    setLocationMessage(
-      action === "check-in"
-        ? "Your check-in was recorded successfully."
-        : "Your check-out was recorded successfully."
-    );
-
-    setScreen("dashboard");
-  } catch (error) {
-    setLocationMessage(
-      error instanceof Error
-        ? error.message
-        : "Unable to retrieve your location or record attendance."
-    );
-  } finally {
-    setAttendanceBusy(false);
-  }
-};
 
 const openClock = () => {
   const availableShifts = myShifts
