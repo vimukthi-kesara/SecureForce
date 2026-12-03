@@ -71,6 +71,41 @@ function mapApiStaff(person: ApiStaff): Staff {
   };
 }
 
+function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
+  if (rows.length === 0) {
+    window.alert("There is no data to export.");
+    return;
+  }
+
+  const headers = Object.keys(rows[0]);
+  const escapeCsv = (value: unknown) => {
+    const text = value == null ? "" : String(value);
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+
+  const csv = [
+    headers.map(escapeCsv).join(","),
+    ...rows.map(row => headers.map(header => escapeCsv(row[header])).join(",")),
+  ].join("\\r\\n");
+
+  const blob = new Blob(["\\uFEFF", csv], {
+    type: "text/csv;charset=utf-8;",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function getAuthToken() {
+  return localStorage.getItem("secureforce_token") ||
+    sessionStorage.getItem("secureforce_token");
+}
+
 const navItems = [
   { name: "Dashboard", icon: LayoutDashboard },
   { name: "Staff", icon: Users },
@@ -105,6 +140,41 @@ function App() {
   const [emergencyError, setEmergencyError] = useState("");
   const [emergencyLoading, setEmergencyLoading] = useState(false);
   const [emergencyBusyId, setEmergencyBusyId] = useState<number | null>(null);
+  const [emergencyRefreshKey, setEmergencyRefreshKey] = useState(0);
+  const [dataRefreshKey, setDataRefreshKey] = useState(0);
+
+  // Live notifications
+  type NotificationItem = {
+    notification_id: number;
+    title: string;
+    message: string;
+    event_type: string;
+    related_entity: string | null;
+    related_id: number | null;
+    is_read: boolean;
+    created_at: string;
+  };
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationsError, setNotificationsError] = useState("");
+  const [notificationBusy, setNotificationBusy] = useState(false);
+
+  // Persistent system settings
+  const [systemSettings, setSystemSettings] = useState({
+    system_name: "",
+    organization: "",
+  });
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState("");
+  const [settingsSuccess, setSettingsSuccess] = useState("");
+
+  // Report export controls
+  const [reportMonth, setReportMonth] = useState(
+    new Date().toLocaleDateString("en-CA").slice(0, 7)
+  );
+  const [reportBusyType, setReportBusyType] = useState<string | null>(null);
+  const [reportError, setReportError] = useState("");
 
   // Staff management state
   const [staff, setStaff] = useState<Staff[]>([]);
@@ -147,10 +217,96 @@ const [newAccount, setNewAccount] = useState({
 
   // Rota management state
   const [rota, setRota] = useState<RotaShift[]>([]);
+
+  const [rotaView, setRotaView] = useState<"Week" | "Month">("Week");
+const [rotaCurrentDate, setRotaCurrentDate] = useState(() => {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date;
+});
+
+function shiftRotaDate(direction: -1 | 1) {
+  setRotaCurrentDate(current => {
+    const next = new Date(current);
+    if (rotaView === "Week") {
+      next.setDate(next.getDate() + direction * 7);
+    } else {
+      next.setMonth(next.getMonth() + direction);
+    }
+    return next;
+  });
+}
+
+function shiftScheduleDate(direction: -1 | 1) {
+  setRotaView("Week");
+  setRotaCurrentDate(current => {
+    const next = new Date(current);
+    next.setDate(next.getDate() + direction * 7);
+    return next;
+  });
+}
+
+function getRotaDateRange() {
+  const start = new Date(rotaCurrentDate);
+  const end = new Date(rotaCurrentDate);
+
+  if (rotaView === "Week") {
+    const daysFromMonday = (start.getDay() + 6) % 7;
+    start.setDate(start.getDate() - daysFromMonday);
+    end.setTime(start.getTime());
+    end.setDate(start.getDate() + 6);
+  } else {
+    start.setDate(1);
+    end.setMonth(end.getMonth() + 1, 0);
+  }
+
+  start.setHours(0, 0, 0, 0);
+  end.setHours(23, 59, 59, 999);
+  return { start, end };
+}
+
+function formatRotaDate(date: Date) {
+  return date.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatShiftDate(value: string) {
+  const datePart = String(value ?? "").slice(0, 10);
+  const match = datePart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+
+  if (!match) return "Date unavailable";
+
+  const date = new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3])
+  );
+
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : formatRotaDate(date);
+}
+
+const { start: rotaRangeStart, end: rotaRangeEnd } = getRotaDateRange();
+
+const visibleRota = rota.filter(shift => {
+  const datePart = String(shift.shift_date ?? "").slice(0, 10);
+  const match = datePart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+
+  const shiftDate = new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3])
+  );
+
+  return shiftDate >= rotaRangeStart && shiftDate <= rotaRangeEnd;
+});
   
 // Build the current Monday-Sunday week
 const scheduleDates = Array.from({ length: 7 }, (_, index) => {
-  const date = new Date();
+  const date = new Date(rotaCurrentDate);
   date.setHours(0, 0, 0, 0);
 
   const daysFromMonday = (date.getDay() + 6) % 7;
@@ -160,11 +316,11 @@ const scheduleDates = Array.from({ length: 7 }, (_, index) => {
 });
 
 // Build schedule rows using real rota records
-const scheduleRows = Array.from(
-  new Map(rota.map((shift) => [shift.staff_id, shift.full_name])).entries()
-).map(([staffId, name]) => ({
-  staffId,
-  name,
+const scheduleRows = staff
+  .filter(person => person.status === "Active")
+  .map(person => ({
+  staffId: Number(person.id),
+  name: person.name,
   shifts: scheduleDates.map((date) => {
     const dateKey = [
       date.getFullYear(),
@@ -174,7 +330,7 @@ const scheduleRows = Array.from(
 
     const dayShifts = rota.filter(
       (shift) =>
-        shift.staff_id === staffId &&
+        shift.staff_id === Number(person.id) &&
         String(shift.shift_date).slice(0, 10) === dateKey
     );
 
@@ -234,6 +390,7 @@ const scheduleRows = Array.from(
   (page !== "Staff" &&
     page !== "Users" &&
     page !== "Rota Management" &&
+    page !== "Schedules" &&
     page !== "Dashboard")
 ) return;
 
@@ -290,7 +447,7 @@ const scheduleRows = Array.from(
     loadStaff();
 
     return () => controller.abort();
-  }, [loggedIn, page]);
+  }, [loggedIn, page, dataRefreshKey]);
 
   // Load user accounts when User Management is opened
 useEffect(() => {
@@ -382,7 +539,7 @@ useEffect(() => {
   }
 
   loadRota();
-}, [loggedIn, page]);
+}, [loggedIn, page, dataRefreshKey]);
 
   // Load real emergency alerts while the admin emergency page is open.
   useEffect(() => {
@@ -403,7 +560,7 @@ useEffect(() => {
     loadAlerts();
     const timer = window.setInterval(loadAlerts, 10000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [loggedIn, page]);
+  }, [loggedIn, page, emergencyRefreshKey]);
 
   async function acknowledgeEmergencyAlert(alertId: number) {
     const token = localStorage.getItem("secureforce_token") || sessionStorage.getItem("secureforce_token");
@@ -417,6 +574,155 @@ useEffect(() => {
     } catch (e) { setEmergencyError(e instanceof Error ? e.message : "Unable to acknowledge alert."); }
     finally { setEmergencyBusyId(null); }
   }
+
+  // Load notifications from the live API
+  async function loadNotifications() {
+    const token = getAuthToken();
+    if (!token) {
+      setNotificationsError("Please log in again.");
+      return;
+    }
+    setNotificationsLoading(true);
+    setNotificationsError("");
+    try {
+      const response = await fetch(`${API_URL}/api/notifications`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load notifications.");
+      setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+    } catch (error) {
+      setNotificationsError(error instanceof Error ? error.message : "Unable to load notifications.");
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }
+
+  async function markNotificationRead(notificationId: number) {
+    const token = getAuthToken();
+    if (!token) { setNotificationsError("Please log in again."); return; }
+    setNotificationBusy(true);
+    setNotificationsError("");
+    try {
+      const response = await fetch(`${API_URL}/api/notifications/${notificationId}/read`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to update notification.");
+      setNotifications(current => current.map(item =>
+        item.notification_id === notificationId ? { ...item, is_read: true } : item
+      ));
+    } catch (error) {
+      setNotificationsError(error instanceof Error ? error.message : "Unable to update notification.");
+    } finally {
+      setNotificationBusy(false);
+    }
+  }
+
+  async function markAllNotificationsRead() {
+    const token = getAuthToken();
+    if (!token) { setNotificationsError("Please log in again."); return; }
+    setNotificationBusy(true);
+    setNotificationsError("");
+    try {
+      const response = await fetch(`${API_URL}/api/notifications/read-all`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.message || "Unable to update notifications.");
+      }
+      setNotifications(current => current.map(item => ({ ...item, is_read: true })));
+    } catch (error) {
+      setNotificationsError(error instanceof Error ? error.message : "Unable to update notifications.");
+    } finally {
+      setNotificationBusy(false);
+    }
+  }
+
+  async function loadSystemSettings() {
+    const token = getAuthToken();
+    if (!token) { setSettingsError("Please log in again."); return; }
+    setSettingsLoading(true);
+    setSettingsError("");
+    try {
+      const response = await fetch(`${API_URL}/api/settings`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load system settings.");
+      setSystemSettings({
+        system_name: data.settings?.system_name ?? "",
+        organization: data.settings?.organization ?? "",
+      });
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : "Unable to load system settings.");
+    } finally {
+      setSettingsLoading(false);
+    }
+  }
+
+  async function saveSystemSettings(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const token = getAuthToken();
+    if (!token) { setSettingsError("Please log in again."); return; }
+    setSettingsSaving(true);
+    setSettingsError("");
+    setSettingsSuccess("");
+    try {
+      const response = await fetch(`${API_URL}/api/settings`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(systemSettings),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to save system settings.");
+      setSystemSettings(data.settings ?? systemSettings);
+      setSettingsSuccess(data.message || "Settings saved successfully.");
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : "Unable to save system settings.");
+    } finally {
+      setSettingsSaving(false);
+    }
+  }
+
+  async function exportReport(type: string, title: string) {
+    const token = getAuthToken();
+    if (!token) { setReportError("Please log in again."); return; }
+    setReportBusyType(type);
+    setReportError("");
+    try {
+      const response = await fetch(
+        `${API_URL}/api/reports/${type}?month=${encodeURIComponent(reportMonth)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || `Unable to generate ${title.toLowerCase()}.`);
+      const rows = Array.isArray(data.rows) ? data.rows : [];
+      if (rows.length === 0) {
+        setReportError(`${title}: no records were found for ${reportMonth}.`);
+        return;
+      }
+      downloadCsv(`${type}-report-${reportMonth}.csv`, rows);
+    } catch (error) {
+      setReportError(error instanceof Error ? error.message : `Unable to export ${title.toLowerCase()}.`);
+    } finally {
+      setReportBusyType(null);
+    }
+  }
+
+  useEffect(() => {
+    if (loggedIn && page === "Notifications") void loadNotifications();
+  }, [loggedIn, page]);
+
+  useEffect(() => {
+    if (loggedIn && page === "Settings") void loadSystemSettings();
+  }, [loggedIn, page]);
 
   // Admin login
   async function handleLogin(e: React.FormEvent<HTMLFormElement>) {
@@ -1161,7 +1467,7 @@ async function toggleUserStatus(user: UserAccount) {
         </header>
 
         <div className="page-content">
-          {page === "Dashboard" && <Dashboard staff={staff} rota={rota} staffLoading={staffLoading} rotaLoading={rotaLoading} />}
+          {page === "Dashboard" && <Dashboard staff={staff} rota={rota} staffLoading={staffLoading} rotaLoading={rotaLoading} onRefresh={() => setDataRefreshKey(value => value + 1)} />}
 
          
           {/* STAFF MANAGEMENT */}
@@ -1464,23 +1770,44 @@ async function toggleUserStatus(user: UserAccount) {
               </div>
 
               <div className="toolbar">
-                <button className="outline-button">
-                  <ChevronLeft size={17} />
-                </button>
+  <button
+    className="outline-button"
+    onClick={() => shiftRotaDate(-1)}
+    aria-label="Previous period"
+  >
+    <ChevronLeft size={17} />
+  </button>
 
-                <button className="outline-button">
-                  <CalendarDays size={17} /> May 20 – May 26, 2026
-                </button>
+  <button
+    className="outline-button"
+    onClick={() => {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      setRotaCurrentDate(today);
+    }}
+  >
+    <CalendarDays size={17} />
+    {formatRotaDate(rotaRangeStart)} – {formatRotaDate(rotaRangeEnd)}
+  </button>
 
-                <button className="outline-button">
-                  <ChevronRight size={17} />
-                </button>
+  <button
+    className="outline-button"
+    onClick={() => shiftRotaDate(1)}
+    aria-label="Next period"
+  >
+    <ChevronRight size={17} />
+  </button>
 
-                <select>
-                  <option>Week</option>
-                  <option>Month</option>
-                </select>
-              </div>
+  <select
+    value={rotaView}
+    onChange={event =>
+      setRotaView(event.target.value as "Week" | "Month")
+    }
+  >
+    <option value="Week">Week</option>
+    <option value="Month">Month</option>
+  </select>
+</div>
 
               {rotaError && (
                 <div className="error-message">{rotaError}</div>
@@ -1504,17 +1831,15 @@ async function toggleUserStatus(user: UserAccount) {
                       <tr>
                         <td colSpan={6}>Loading shifts...</td>
                       </tr>
-                    ) : rota.length === 0 ? (
+                    ) : visibleRota.length === 0 ? (
                       <tr>
                         <td colSpan={6}>No shifts scheduled yet.</td>
                       </tr>
                     ) : (
-                      rota.map(shift => (
+                      visibleRota.map(shift => (
                         <tr key={shift.rota_id}>
                           <td>
-                            {new Date(
-                              `${shift.shift_date}T00:00:00`
-                            ).toLocaleDateString()}
+                            {formatShiftDate(shift.shift_date)}
                           </td>
 
                           <td>{shift.shift_status}</td>
@@ -1579,69 +1904,73 @@ async function toggleUserStatus(user: UserAccount) {
   <section>
     <div className="page-heading">
       <h1>Staff Schedule</h1>
-
       <div className="toolbar">
+        <button className="outline-button" onClick={() => shiftScheduleDate(-1)} aria-label="Previous week">
+          <ChevronLeft size={16} /> Previous
+        </button>
         <span>
           Week of{" "}
           {scheduleDates[0].toLocaleDateString("en-GB", {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
+            day: "2-digit", month: "short", year: "numeric",
           })}
         </span>
-
-        <select defaultValue="Week">
-          <option>Week</option>
-        </select>
-
-        <button className="outline-button">
-          <Download size={16} /> Export
+        <button className="outline-button" onClick={() => {
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+          setRotaCurrentDate(today);
+          setRotaView("Week");
+        }}>
+          Today
+        </button>
+        <button className="outline-button" onClick={() => shiftScheduleDate(1)} aria-label="Next week">
+          Next <ChevronRight size={16} />
+        </button>
+        <button
+          className="outline-button"
+          onClick={() => downloadCsv(
+            `staff-schedule-${scheduleDates[0].toISOString().slice(0, 10)}.csv`,
+            scheduleRows.map(person => ({
+              Staff: person.name,
+              ...Object.fromEntries(scheduleDates.map((date, index) => [
+                date.toLocaleDateString("en-GB"),
+                person.shifts[index]?.label ?? "Off",
+              ])),
+            }))
+          )}
+          disabled={staffLoading || rotaLoading || scheduleRows.length === 0}
+        >
+          <Download size={16} /> Export CSV
         </button>
       </div>
     </div>
 
-    {rotaError && (
-      <div className="error-message">{rotaError}</div>
-    )}
+    {rotaError && <div className="error-message">{rotaError}</div>}
+    {staffError && <div className="error-message">{staffError}</div>}
 
     <div className="table-card schedule-card">
       <table className="schedule-table">
         <thead>
           <tr>
             <th>Staff</th>
-
             {scheduleDates.map((date) => (
               <th key={date.toISOString()}>
-                {date.toLocaleDateString("en-GB", {
-                  weekday: "short",
-                  day: "2-digit",
-                })}
+                {date.toLocaleDateString("en-GB", { weekday: "short", day: "2-digit" })}
               </th>
             ))}
           </tr>
         </thead>
-
         <tbody>
-          {rotaLoading ? (
-            <tr>
-              <td colSpan={8}>Loading staff schedules...</td>
-            </tr>
+          {staffLoading || rotaLoading ? (
+            <tr><td colSpan={8}>Loading staff schedules...</td></tr>
           ) : scheduleRows.length === 0 ? (
-            <tr>
-              <td colSpan={8}>
-                No rota shifts found for the current week.
-              </td>
-            </tr>
+            <tr><td colSpan={8}>No active staff members found. Add staff in Staff Management.</td></tr>
           ) : (
-            scheduleRows.map((person) => (
+            scheduleRows.map(person => (
               <tr key={person.staffId}>
                 <td className="name-cell">{person.name}</td>
-
                 {person.shifts.map((shift, index) => (
                   <td key={index}>
-                    <span className={`shift-tag ${shift.className}`}>
-                      {shift.label}
-                    </span>
+                    <span className={`shift-tag ${shift.className}`}>{shift.label}</span>
                   </td>
                 ))}
               </tr>
@@ -1657,7 +1986,7 @@ async function toggleUserStatus(user: UserAccount) {
           {/* PAYROLL */}
           {page === "Emergency Alerts" && (
             <section>
-              <div className="page-heading"><h1>Emergency Alerts</h1><button className="secondary-button" onClick={() => setPage("Emergency Alerts")}><RefreshCw size={16} /> Refresh</button></div>
+              <div className="page-heading"><h1>Emergency Alerts</h1><button className="secondary-button" onClick={() => setEmergencyRefreshKey(value => value + 1)} disabled={emergencyLoading}><RefreshCw size={16} /> {emergencyLoading ? "Refreshing..." : "Refresh"}</button></div>
               <p className="muted-text">Live alert queue refreshes every 10 seconds while this page is open. Acknowledgement confirms that an authorised supervisor/admin has seen the alert; it does not itself dispatch emergency services.</p>
               {emergencyError && <div className="error-message">{emergencyError}</div>}
               {emergencyLoading && <p>Loading emergency alerts...</p>}
@@ -1683,16 +2012,35 @@ async function toggleUserStatus(user: UserAccount) {
             <section>
               <div className="page-heading">
                 <h1>Reports</h1>
+                <div className="toolbar">
+                  <label htmlFor="report-month">Report month</label>
+                  <input
+                    id="report-month"
+                    type="month"
+                    value={reportMonth}
+                    onChange={event => setReportMonth(event.target.value)}
+                  />
+                </div>
               </div>
-
+              {reportError && <div className="error-message">{reportError}</div>}
               <div className="report-grid">
-                {["Staff Report", "Attendance Report", "Rota Report", "Payroll Report"].map(item => (
-                  <div className="report-card" key={item}>
+                {[
+                  { type: "staff", title: "Staff Report" },
+                  { type: "attendance", title: "Attendance Report" },
+                  { type: "rota", title: "Rota Report" },
+                  { type: "payroll", title: "Payroll Report" },
+                ].map(report => (
+                  <div className="report-card" key={report.type}>
                     <FileText size={27} />
-                    <h3>{item}</h3>
-                    <p>View and export {item.toLowerCase()}.</p>
-                    <button className="outline-button">
-                      <Download size={16} /> Export
+                    <h3>{report.title}</h3>
+                    <p>Generate and download live {report.title.toLowerCase()} data.</p>
+                    <button
+                      className="outline-button"
+                      onClick={() => void exportReport(report.type, report.title)}
+                      disabled={reportBusyType !== null}
+                    >
+                      <Download size={16} />
+                      {reportBusyType === report.type ? "Preparing..." : "Export CSV"}
                     </button>
                   </div>
                 ))}
@@ -1700,52 +2048,101 @@ async function toggleUserStatus(user: UserAccount) {
             </section>
           )}
 
+
           {/* NOTIFICATIONS */}
           {page === "Notifications" && (
             <section>
               <div className="page-heading">
                 <h1>Notifications</h1>
+                <div className="toolbar">
+                  <button className="outline-button" onClick={() => void loadNotifications()} disabled={notificationsLoading}>
+                    <RefreshCw size={16} /> {notificationsLoading ? "Refreshing..." : "Refresh"}
+                  </button>
+                  <button
+                    className="primary-button"
+                    onClick={() => void markAllNotificationsRead()}
+                    disabled={notificationBusy || notifications.every(item => item.is_read) || notifications.length === 0}
+                  >
+                    <Check size={16} /> Mark All as Read
+                  </button>
+                </div>
               </div>
-
+              {notificationsError && <div className="error-message">{notificationsError}</div>}
               <div className="table-card notification-list">
-                {[
-                  "New shift assigned to Kasun Fernando",
-                  "Schedule updated for May 26",
-                  "System backup completed"
-                ].map((item, i) => (
-                  <div className="notification-row" key={i}>
-                    <Bell size={19} />
-                    <div>
-                      <strong>{item}</strong>
-                      <p>{i + 1} hour ago</p>
+                {notificationsLoading ? (
+                  <p>Loading notifications...</p>
+                ) : notifications.length === 0 ? (
+                  <p>No notifications have been recorded.</p>
+                ) : (
+                  notifications.map(item => (
+                    <div className={`notification-row ${item.is_read ? "read" : "unread"}`} key={item.notification_id}>
+                      <Bell size={19} />
+                      <div className="notification-content">
+                        <strong>{item.title}</strong>
+                        <p>{item.message}</p>
+                        <small>{new Date(item.created_at).toLocaleString()} · {item.event_type.replaceAll("_", " ")}</small>
+                      </div>
+                      {!item.is_read && (
+                        <button
+                          className="outline-button"
+                          onClick={() => void markNotificationRead(item.notification_id)}
+                          disabled={notificationBusy}
+                        >
+                          <Check size={15} /> Mark Read
+                        </button>
+                      )}
+                      {item.is_read && <span className="status-pill status-success">Read</span>}
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </section>
           )}
+
 
           {/* SETTINGS */}
           {page === "Settings" && (
             <section>
               <div className="page-heading">
                 <h1>Settings</h1>
+                <button className="outline-button" onClick={() => void loadSystemSettings()} disabled={settingsLoading || settingsSaving}>
+                  <RefreshCw size={16} /> Refresh
+                </button>
               </div>
-
-              <div className="settings-card">
+              <form className="settings-card" onSubmit={saveSystemSettings}>
                 <h3>System Settings</h3>
-                <p>Manage your SecureForce administration preferences.</p>
-
-                <label>System Name</label>
-                <input defaultValue="SecureForce" />
-
-                <label>Organization</label>
-                <input defaultValue="SST Security Service" />
-
-                <button className="primary-button">Save Settings</button>
-              </div>
+                <p>Manage the system name and organization displayed by SecureForce.</p>
+                {settingsLoading ? (
+                  <p>Loading saved settings...</p>
+                ) : (
+                  <>
+                    <label htmlFor="system-name">System Name</label>
+                    <input
+                      id="system-name"
+                      value={systemSettings.system_name}
+                      onChange={event => setSystemSettings(current => ({ ...current, system_name: event.target.value }))}
+                      maxLength={100}
+                      required
+                    />
+                    <label htmlFor="organization-name">Organization</label>
+                    <input
+                      id="organization-name"
+                      value={systemSettings.organization}
+                      onChange={event => setSystemSettings(current => ({ ...current, organization: event.target.value }))}
+                      maxLength={150}
+                      required
+                    />
+                    {settingsError && <div className="error-message">{settingsError}</div>}
+                    {settingsSuccess && <div className="success-message">{settingsSuccess}</div>}
+                    <button className="primary-button" type="submit" disabled={settingsSaving}>
+                      {settingsSaving ? "SAVING..." : "Save Settings"}
+                    </button>
+                  </>
+                )}
+              </form>
             </section>
           )}
+
         </div>
       </main>
 
@@ -2000,7 +2397,7 @@ async function toggleUserStatus(user: UserAccount) {
 }
 
 // DASHBOARD - all figures are calculated from live staff and rota records.
-function Dashboard({ staff, rota, staffLoading, rotaLoading }: { staff: Staff[]; rota: RotaShift[]; staffLoading: boolean; rotaLoading: boolean }) {
+function Dashboard({ staff, rota, staffLoading, rotaLoading, onRefresh }: { staff: Staff[]; rota: RotaShift[]; staffLoading: boolean; rotaLoading: boolean; onRefresh: () => void }) {
   const today = new Date();
   const dateKey = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
   const todayShifts = rota.filter((item) => String(item.shift_date).slice(0,10) === dateKey && item.shift_status?.toUpperCase() !== "CANCELLED");
@@ -2011,7 +2408,7 @@ function Dashboard({ staff, rota, staffLoading, rotaLoading }: { staff: Staff[];
   const loading = staffLoading || rotaLoading;
   return (
     <section>
-      <div className="page-heading"><h1>Dashboard</h1><p>Live operational overview · {today.toLocaleDateString()}</p></div>
+      <div className="page-heading"><h1>Dashboard</h1><p>Live operational overview · {today.toLocaleDateString()}</p><button className="outline-button" onClick={onRefresh} disabled={loading}><RefreshCw size={16} /> {loading ? "Refreshing..." : "Refresh"}</button></div>
       {loading && <p>Loading live dashboard data...</p>}
       <div className="stats-grid">
         {[["Total Staff", String(staff.length), Users],["Active Staff", String(staff.filter((p) => p.status === "Active").length), CheckCircle2],["Shifts Today", String(todayShifts.length), Clock],["Upcoming Shifts", String(upcoming.length), CalendarDays]].map(([label,value,Icon]) => { const I = Icon as typeof Users; return <div className="stat-card" key={label as string}><div className="stat-label">{label as string}</div><I size={21}/><div className="stat-value">{value as string}</div></div>; })}
