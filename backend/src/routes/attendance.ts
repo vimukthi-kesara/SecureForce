@@ -1,5 +1,6 @@
 
 import { Router, Response } from "express";
+import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import {
   authenticateToken,
@@ -309,5 +310,300 @@ router.post("/:rotaId/check-out", async (req, res: Response) => {
     });
   }
 });
+
+
+// POST /api/attendance/sync
+// Processes offline attendance events in the order received.
+router.post("/sync", async (req, res: Response) => {
+  const authReq = req as AuthRequest;
+  const userId = Number(authReq.user?.userId);
+  const role = authReq.user?.role;
+
+  if (!userId || !Number.isInteger(userId)) {
+    return res.status(401).json({
+      message: "User authentication required.",
+    });
+  }
+
+  if (role !== "SECURITY_GUARD") {
+    return res.status(403).json({
+      message: "Only security guards can sync attendance.",
+    });
+  }
+
+  const events = req.body?.events;
+
+  if (!Array.isArray(events) || events.length === 0 || events.length > 50) {
+    return res.status(400).json({
+      message: "Provide between 1 and 50 attendance events.",
+    });
+  }
+
+  const results: any[] = [];
+
+    for (const event of events) {
+  let client: PoolClient;
+
+  try {
+    client = await pool.connect();
+  } catch (connectionError) {
+    console.error("Attendance database connection error:", connectionError);
+
+    results.push({
+      event_id: event?.event_id ?? null,
+      status: "rejected",
+      message: "Database temporarily unavailable. Please try syncing again.",
+    });
+
+    break;
+  }
+
+  try {
+    await client.query("BEGIN");
+
+      const eventId = event?.event_id;
+      const rotaId = Number(event?.rota_id);
+      const action = event?.action;
+      const capturedAt = event?.captured_at;
+      const latitude = event?.latitude;
+      const longitude = event?.longitude;
+
+      if (
+        typeof eventId !== "string" ||
+        eventId.length < 1 ||
+        eventId.length > 120 ||
+        !Number.isInteger(rotaId) ||
+        rotaId <= 0 ||
+        !["check-in", "check-out"].includes(action)
+      ) {
+        throw new Error("Invalid attendance event.");
+      }
+
+            if (typeof capturedAt !== "string") {
+        throw new Error("Invalid attendance event time.");
+      }
+
+      const capturedTime = new Date(capturedAt);
+
+      if (
+        !Number.isFinite(capturedTime.getTime()) ||
+        capturedTime.getTime() > Date.now() + 5 * 60 * 1000
+      ) {
+        throw new Error("Invalid attendance event time.");
+      }
+
+      if (
+        (latitude !== null &&
+          latitude !== undefined &&
+          (typeof latitude !== "number" ||
+            !Number.isFinite(latitude) ||
+            latitude < -90 ||
+            latitude > 90)) ||
+        (longitude !== null &&
+          longitude !== undefined &&
+          (typeof longitude !== "number" ||
+            !Number.isFinite(longitude) ||
+            longitude < -180 ||
+            longitude > 180))
+      ) {
+        throw new Error("Invalid GPS coordinates.");
+      }
+
+      if (
+        action === "check-in" &&
+        (typeof latitude !== "number" || typeof longitude !== "number")
+      ) {
+        throw new Error("GPS coordinates are required for check-in.");
+      }
+
+      // Reserve the unique event ID inside this transaction.
+      const reserved = await client.query(
+        `INSERT INTO attendance_sync_events
+          (event_id, user_id, rota_id, action, captured_at, latitude, longitude)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (event_id) DO NOTHING
+         RETURNING event_id`,
+        [
+          eventId,
+          userId,
+          rotaId,
+          action,
+          capturedTime.toISOString(),
+          latitude ?? null,
+          longitude ?? null,
+        ]
+      );
+
+      if (reserved.rows.length === 0) {
+                const existing = await client.query(
+          `SELECT user_id, rota_id, action, captured_at, latitude, longitude
+           FROM attendance_sync_events
+           WHERE event_id = $1`,
+          [eventId]
+        );
+
+        await client.query("COMMIT");
+
+        const previous = existing.rows[0];
+
+        results.push({
+          event_id: eventId,
+                    status:
+            previous &&
+            Number(previous.user_id) === userId &&
+            Number(previous.rota_id) === rotaId &&
+            previous.action === action &&
+            new Date(previous.captured_at).getTime() === capturedTime.getTime() &&
+            (previous.latitude == null ? latitude == null : Number(previous.latitude) === latitude) &&
+            (previous.longitude == null ? longitude == null : Number(previous.longitude) === longitude)
+              ? "duplicate"
+              : "rejected",
+          message: "This event ID has already been used.",
+        });
+
+        if (results[results.length - 1].status === "rejected") {
+  break;
+}
+
+continue;
+      }
+
+      // Lock the assigned shift while processing this event.
+      const shift = await client.query(
+        `SELECT r.rota_id, r.site_latitude, r.site_longitude
+         FROM rota r
+         JOIN staff s ON r.staff_id = s.staff_id
+         WHERE r.rota_id = $1
+           AND s.user_id = $2
+           AND UPPER(r.shift_status) <> 'CANCELLED'
+         FOR UPDATE OF r`,
+        [rotaId, userId]
+      );
+
+      if (shift.rows.length === 0) {
+        throw new Error("Shift not found or not assigned to you.");
+      }
+
+      let attendance;
+
+      if (action === "check-in") {
+        const assignedShift = shift.rows[0];
+
+        if (
+          assignedShift.site_latitude == null ||
+          assignedShift.site_longitude == null
+        ) {
+          throw new Error("Duty-site GPS location is not configured.");
+        }
+
+        const distance = calculateDistance(
+          Number(assignedShift.site_latitude),
+          Number(assignedShift.site_longitude),
+          latitude,
+          longitude
+        );
+
+        if (distance > GEOFENCE_RADIUS_METERS) {
+          throw new Error(
+            `Outside the permitted duty-site area. Distance: ${Math.round(distance)} metres.`
+          );
+        }
+
+        const saved = await client.query(
+          `INSERT INTO attendance_records (
+             rota_id,
+             check_in_time,
+             check_in_latitude,
+             check_in_longitude,
+             attendance_status
+           )
+           VALUES ($1, $2, $3, $4, 'PRESENT')
+           ON CONFLICT (rota_id)
+           DO UPDATE SET
+             check_in_time = EXCLUDED.check_in_time,
+             check_in_latitude = EXCLUDED.check_in_latitude,
+             check_in_longitude = EXCLUDED.check_in_longitude,
+             attendance_status = 'PRESENT',
+             updated_at = CURRENT_TIMESTAMP
+           WHERE attendance_records.check_in_time IS NULL
+           RETURNING *`,
+          [rotaId, capturedTime.toISOString(), latitude, longitude]
+        );
+
+        if (saved.rows.length === 0) {
+          throw new Error("You have already checked in for this shift.");
+        }
+
+        attendance = saved.rows[0];
+      } else {
+        const saved = await client.query(
+          `UPDATE attendance_records a
+           SET
+             check_out_time = $1,
+             check_out_latitude = $2,
+             check_out_longitude = $3,
+             updated_at = CURRENT_TIMESTAMP
+           FROM rota r
+           JOIN staff s ON r.staff_id = s.staff_id
+           WHERE a.rota_id = r.rota_id
+             AND a.rota_id = $4
+             AND s.user_id = $5
+             AND a.check_in_time IS NOT NULL
+             AND a.check_out_time IS NULL
+           RETURNING a.*`,
+          [
+            capturedTime.toISOString(),
+            latitude ?? null,
+            longitude ?? null,
+            rotaId,
+            userId,
+          ]
+        );
+
+        if (saved.rows.length === 0) {
+          throw new Error(
+            "Unable to check out. Check in first or verify that you have not already checked out."
+          );
+        }
+
+        attendance = saved.rows[0];
+      }
+
+      await client.query("COMMIT");
+
+      results.push({
+        event_id: eventId,
+        status: "success",
+        attendance,
+      });
+            } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Attendance rollback error:", rollbackError);
+      }
+
+      results.push({
+        event_id: event?.event_id ?? null,
+        status: "rejected",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not process attendance event.",
+      });
+
+      break;
+      
+    } finally {
+      client.release();
+    }
+  }
+
+  return res.json({
+    status: "success",
+    results,
+  });
+});
+
 
 export default router;
