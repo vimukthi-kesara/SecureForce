@@ -16,7 +16,7 @@ const API_URL = "https://secureforce-1w63.netlify.app";
 type Page =
   | "Dashboard" | "Staff" | "Users" | "Rota Management"
   | "Schedules" | "Payroll" | "Reports"
-  | "Notifications" | "Settings" | "Emergency Alerts";
+  | "Attendance" | "Notifications" | "Settings" | "Emergency Alerts";
 
 type Staff = {
   id: string;
@@ -86,9 +86,9 @@ function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
   const csv = [
     headers.map(escapeCsv).join(","),
     ...rows.map(row => headers.map(header => escapeCsv(row[header])).join(",")),
-  ].join("\\r\\n");
+  ].join("\r\n");
 
-  const blob = new Blob(["\\uFEFF", csv], {
+  const blob = new Blob(["\uFEFF", csv], {
     type: "text/csv;charset=utf-8;",
   });
   const url = URL.createObjectURL(blob);
@@ -112,6 +112,7 @@ const navItems = [
   { name: "Users", icon: Users },
   { name: "Rota Management", icon: CalendarDays },
   { name: "Schedules", icon: CalendarRange },
+  { name: "Attendance", icon: Clock },
   { name: "Payroll", icon: Wallet },
   { name: "Reports", icon: FileText },
   { name: "Notifications", icon: Bell },
@@ -175,6 +176,34 @@ function App() {
   );
   const [reportBusyType, setReportBusyType] = useState<string | null>(null);
   const [reportError, setReportError] = useState("");
+
+  // Attendance management state
+  type AttendanceRecord = {
+    rota_id: number;
+    attendance_status?: string | null;
+    check_in_time?: string | null;
+    check_out_time?: string | null;
+    check_in_latitude?: number | null;
+    check_in_longitude?: number | null;
+    check_out_latitude?: number | null;
+    check_out_longitude?: number | null;
+    shift_date: string;
+    start_time: string;
+    end_time: string;
+    site_location: string;
+    site_latitude?: number | null;
+    site_longitude?: number | null;
+    staff_id: number;
+    employee_number: string;
+    full_name: string;
+  };
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [attendanceLoading, setAttendanceLoading] = useState(false);
+  const [attendanceError, setAttendanceError] = useState("");
+  const [attendanceRefreshKey, setAttendanceRefreshKey] = useState(0);
+  const [attendanceMonth, setAttendanceMonth] = useState("");
+  const [attendanceStaffFilter, setAttendanceStaffFilter] = useState("all");
+  const [attendanceStatusFilter, setAttendanceStatusFilter] = useState("all");
 
   // Staff management state
   const [staff, setStaff] = useState<Staff[]>([]);
@@ -574,6 +603,52 @@ useEffect(() => {
     } catch (e) { setEmergencyError(e instanceof Error ? e.message : "Unable to acknowledge alert."); }
     finally { setEmergencyBusyId(null); }
   }
+
+  // Load attendance records when Attendance Management is opened.
+  useEffect(() => {
+    if (!loggedIn || page !== "Attendance") return;
+
+    let active = true;
+
+    async function loadAttendance() {
+      setAttendanceLoading(true);
+      setAttendanceError("");
+
+      const token = getAuthToken();
+      if (!token) {
+        setAttendanceError("Please log in again.");
+        setAttendanceLoading(false);
+        return;
+      }
+
+      try {
+        const response = await fetch(`${API_URL}/api/attendance`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Unable to load attendance records.");
+        }
+        if (!Array.isArray(data.attendance)) {
+          throw new Error("Unexpected attendance data received from the server.");
+        }
+
+        if (active) setAttendance(data.attendance);
+      } catch (error) {
+        if (active) {
+          setAttendanceError(
+            error instanceof Error ? error.message : "Unable to load attendance records."
+          );
+        }
+      } finally {
+        if (active) setAttendanceLoading(false);
+      }
+    }
+
+    void loadAttendance();
+    return () => { active = false; };
+  }, [loggedIn, page, attendanceRefreshKey]);
 
   // Load notifications from the live API
   async function loadNotifications() {
@@ -1305,6 +1380,59 @@ async function toggleUserStatus(user: UserAccount) {
       .includes(search.toLowerCase())
   );
 
+  const attendanceMonths = Array.from(
+    new Set(attendance.map(item => String(item.shift_date ?? "").slice(0, 7)).filter(Boolean))
+  ).sort((a, b) => b.localeCompare(a));
+
+  const filteredAttendance = attendance.filter(item => {
+    const month = String(item.shift_date ?? "").slice(0, 7);
+    if (attendanceMonth && month !== attendanceMonth) return false;
+    if (attendanceStaffFilter !== "all" && String(item.staff_id) !== attendanceStaffFilter) return false;
+
+    const checkedIn = Boolean(item.check_in_time);
+    const checkedOut = Boolean(item.check_out_time);
+    if (attendanceStatusFilter === "checked-in" && !checkedIn) return false;
+    if (attendanceStatusFilter === "checked-out" && !checkedOut) return false;
+    if (attendanceStatusFilter === "in-progress" && (!checkedIn || checkedOut)) return false;
+    if (attendanceStatusFilter === "not-checked-in" && checkedIn) return false;
+    return true;
+  });
+
+  function formatAttendanceDate(value: string) {
+    const datePart = String(value ?? "").slice(0, 10);
+    const match = datePart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return "Date unavailable";
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+      .toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  }
+
+  function formatAttendanceTime(value?: string | null) {
+    if (!value) return "—";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("en-GB", {
+      day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
+    });
+  }
+
+  function exportAttendanceCsv() {
+    const rows = filteredAttendance.map(item => ({
+      Employee_ID: item.employee_number,
+      Employee_Name: item.full_name,
+      Shift_Date: String(item.shift_date ?? "").slice(0, 10),
+      Shift_Start: item.start_time,
+      Shift_End: item.end_time,
+      Duty_Site: item.site_location,
+      Check_In: item.check_in_time ?? "",
+      Check_Out: item.check_out_time ?? "",
+      Attendance_Status: item.attendance_status ?? "",
+      Check_In_Latitude: item.check_in_latitude ?? "",
+      Check_In_Longitude: item.check_in_longitude ?? "",
+      Check_Out_Latitude: item.check_out_latitude ?? "",
+      Check_Out_Longitude: item.check_out_longitude ?? "",
+    }));
+    downloadCsv("attendance-management.csv", rows);
+  }
+
   // Login screen
   if (!loggedIn) {
     return (
@@ -2002,6 +2130,167 @@ async function toggleUserStatus(user: UserAccount) {
                   </article>
                 ))}
               </div>
+            </section>
+          )}
+
+          {/* ATTENDANCE MANAGEMENT */}
+          {page === "Attendance" && (
+            <section>
+              <div className="page-heading">
+                <div>
+                  <h1>Attendance Management</h1>
+                  <p className="muted-text">Live attendance records received from the SecureForce server.</p>
+                </div>
+                <div className="toolbar">
+                  <button
+                    className="outline-button"
+                    onClick={() => setAttendanceRefreshKey(value => value + 1)}
+                    disabled={attendanceLoading}
+                  >
+                    <RefreshCw size={16} /> {attendanceLoading ? "Refreshing..." : "Refresh"}
+                  </button>
+                  <button
+                    className="outline-button"
+                    onClick={exportAttendanceCsv}
+                    disabled={filteredAttendance.length === 0}
+                  >
+                    <Download size={16} /> Export CSV
+                  </button>
+                </div>
+              </div>
+
+              {attendanceError && <div className="error-message">{attendanceError}</div>}
+
+              <div className="stats-grid">
+                {[
+                  ["Attendance Records", attendance.length, FileText],
+                  ["Checked In", attendance.filter(item => Boolean(item.check_in_time)).length, CheckCircle2],
+                  ["Checked Out", attendance.filter(item => Boolean(item.check_out_time)).length, Check],
+                  ["Currently On Shift", attendance.filter(item => Boolean(item.check_in_time) && !item.check_out_time).length, Clock],
+                ].map(([label, value, Icon]) => {
+                  const StatIcon = Icon as typeof FileText;
+                  return (
+                    <div className="stat-card" key={String(label)}>
+                      <div className="stat-label">{String(label)}</div>
+                      <StatIcon size={21} />
+                      <div className="stat-value">{String(value)}</div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="toolbar">
+                <label htmlFor="attendance-month">Month</label>
+                <select
+                  id="attendance-month"
+                  value={attendanceMonth}
+                  onChange={event => setAttendanceMonth(event.target.value)}
+                >
+                  <option value="">All months</option>
+                  {attendanceMonths.map(month => (
+                    <option value={month} key={month}>
+                      {new Date(`${month}-01T00:00:00`).toLocaleDateString("en-GB", { month: "long", year: "numeric" })}
+                    </option>
+                  ))}
+                </select>
+
+                <label htmlFor="attendance-staff">Employee</label>
+                <select
+                  id="attendance-staff"
+                  value={attendanceStaffFilter}
+                  onChange={event => setAttendanceStaffFilter(event.target.value)}
+                >
+                  <option value="all">All employees</option>
+                  {Array.from(new Map(attendance.map(item => [String(item.staff_id), item])).values())
+                    .sort((a, b) => a.full_name.localeCompare(b.full_name))
+                    .map(item => (
+                      <option value={String(item.staff_id)} key={item.staff_id}>
+                        {item.full_name} ({item.employee_number})
+                      </option>
+                    ))}
+                </select>
+
+                <label htmlFor="attendance-status">Attendance status</label>
+                <select
+                  id="attendance-status"
+                  value={attendanceStatusFilter}
+                  onChange={event => setAttendanceStatusFilter(event.target.value)}
+                >
+                  <option value="all">All statuses</option>
+                  <option value="checked-in">Checked in</option>
+                  <option value="checked-out">Checked out</option>
+                  <option value="in-progress">Currently on shift</option>
+                  <option value="not-checked-in">Not checked in</option>
+                </select>
+              </div>
+
+              <div className="table-card">
+                <div className="table-responsive">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Shift Date</th>
+                        <th>Employee</th>
+                        <th>Duty Site</th>
+                        <th>Scheduled Time</th>
+                        <th>Check In</th>
+                        <th>Check Out</th>
+                        <th>Status</th>
+                        <th>GPS Location</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {attendanceLoading ? (
+                        <tr><td colSpan={8}>Loading attendance records...</td></tr>
+                      ) : filteredAttendance.length === 0 ? (
+                        <tr>
+                          <td colSpan={8}>
+                            {attendance.length === 0
+                              ? "No attendance records have been recorded yet."
+                              : "No attendance records match the selected filters."}
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredAttendance.map(item => {
+                          const checkedIn = Boolean(item.check_in_time);
+                          const checkedOut = Boolean(item.check_out_time);
+                          const statusLabel = checkedOut ? "CHECKED OUT" : checkedIn ? (item.attendance_status || "PRESENT") : (item.attendance_status || "NOT CHECKED IN");
+                          const checkInGps = item.check_in_latitude != null && item.check_in_longitude != null
+                            ? `${Number(item.check_in_latitude).toFixed(5)}, ${Number(item.check_in_longitude).toFixed(5)}`
+                            : "";
+                          const checkOutGps = item.check_out_latitude != null && item.check_out_longitude != null
+                            ? `${Number(item.check_out_latitude).toFixed(5)}, ${Number(item.check_out_longitude).toFixed(5)}`
+                            : "";
+                          return (
+                            <tr key={item.rota_id}>
+                              <td>{formatAttendanceDate(item.shift_date)}</td>
+                              <td>
+                                <strong>{item.full_name}</strong>
+                                <small className="muted-text">{item.employee_number}</small>
+                              </td>
+                              <td>{item.site_location}</td>
+                              <td>{String(item.start_time).slice(0, 5)} – {String(item.end_time).slice(0, 5)}</td>
+                              <td>{formatAttendanceTime(item.check_in_time)}</td>
+                              <td>{formatAttendanceTime(item.check_out_time)}</td>
+                              <td>
+                                <span className={`status ${checkedOut ? "active" : checkedIn ? "active" : "inactive"}`}>
+                                  {String(statusLabel).replaceAll("_", " ")}
+                                </span>
+                              </td>
+                              <td>
+                                {checkInGps && <div><small>In: {checkInGps}</small></div>}
+                                {checkOutGps && <div><small>Out: {checkOutGps}</small></div>}
+                                {!checkInGps && !checkOutGps && "—"}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <p className="muted-text">GPS coordinates are shown when recorded. This page displays server-saved attendance; offline events appear here after successful synchronisation.</p>
             </section>
           )}
 
