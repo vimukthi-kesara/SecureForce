@@ -16,7 +16,7 @@ const API_URL = "https://secureforce-1w63.netlify.app";
 type Page =
   | "Dashboard" | "Staff" | "Users" | "Rota Management"
   | "Schedules" | "Payroll" | "Reports"
-  | "Attendance" | "Notifications" | "Settings" | "Emergency Alerts";
+  | "Attendance" | "Incident Reports" | "Notifications" | "Settings" | "Emergency Alerts";
 
 type Staff = {
   id: string;
@@ -115,6 +115,7 @@ const navItems = [
   { name: "Attendance", icon: Clock },
   { name: "Payroll", icon: Wallet },
   { name: "Reports", icon: FileText },
+  { name: "Incident Reports", icon: FileText },
   { name: "Notifications", icon: Bell },
   { name: "Settings", icon: Settings },
   { name: "Emergency Alerts", icon: AlertTriangle },
@@ -143,6 +144,25 @@ function App() {
   const [emergencyBusyId, setEmergencyBusyId] = useState<number | null>(null);
   const [emergencyRefreshKey, setEmergencyRefreshKey] = useState(0);
   const [dataRefreshKey, setDataRefreshKey] = useState(0);
+
+  // Incident reports
+type IncidentReport = {
+  incident_id: number;
+  report_uuid: string;
+  category: string;
+  description: string;
+  latitude: number | null;
+  longitude: number | null;
+  occurred_at: string;
+  status: string;
+  created_at: string;
+  reported_by?: string;
+};
+
+const [incidentReports, setIncidentReports] = useState<IncidentReport[]>([]);
+const [incidentLoading, setIncidentLoading] = useState(false);
+const [incidentError, setIncidentError] = useState("");
+const [incidentRefreshKey, setIncidentRefreshKey] = useState(0);
 
   // Live notifications
   type NotificationItem = {
@@ -590,6 +610,60 @@ useEffect(() => {
     const timer = window.setInterval(loadAlerts, 10000);
     return () => { active = false; window.clearInterval(timer); };
   }, [loggedIn, page, emergencyRefreshKey]);
+
+  // Load incident reports when the Incident Reports page is open.
+useEffect(() => {
+  if (!loggedIn || page !== "Incident Reports") return;
+
+  let active = true;
+
+  const loadIncidentReports = async () => {
+    const token = getAuthToken();
+
+    if (!token) return;
+
+    setIncidentLoading(true);
+    setIncidentError("");
+
+    try {
+      const response = await fetch(`${API_URL}/api/incidents`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load incident reports.");
+      }
+
+      if (active) {
+        setIncidentReports(
+          Array.isArray(data.incidents) ? data.incidents : []
+        );
+      }
+    } catch (error) {
+      if (active) {
+        setIncidentError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load incident reports."
+        );
+      }
+    } finally {
+      if (active) {
+        setIncidentLoading(false);
+      }
+    }
+  };
+
+  void loadIncidentReports();
+
+  return () => {
+    active = false;
+  };
+}, [loggedIn, page, incidentRefreshKey]);
 
   async function acknowledgeEmergencyAlert(alertId: number) {
     const token = localStorage.getItem("secureforce_token") || sessionStorage.getItem("secureforce_token");
@@ -2293,6 +2367,116 @@ async function toggleUserStatus(user: UserAccount) {
               <p className="muted-text">GPS coordinates are shown when recorded. This page displays server-saved attendance; offline events appear here after successful synchronisation.</p>
             </section>
           )}
+
+
+{/* INCIDENT REPORTS */}
+{page === "Incident Reports" && (
+  <section>
+    <div className="page-heading">
+      <div>
+        <h1>Incident Reports</h1>
+        <p className="muted-text">
+          Incident reports submitted through the SecureForce mobile application.
+        </p>
+      </div>
+
+      <button
+        className="outline-button"
+        onClick={() => setIncidentRefreshKey(value => value + 1)}
+        disabled={incidentLoading}
+      >
+        <RefreshCw size={16} />
+        {incidentLoading ? "Refreshing..." : "Refresh"}
+      </button>
+    </div>
+
+    {incidentError && (
+      <div className="error-message">{incidentError}</div>
+    )}
+
+    <div className="stats-grid">
+      <div className="stat-card">
+        <div className="stat-label">Total Incident Reports</div>
+        <FileText size={21} />
+        <div className="stat-value">{incidentReports.length}</div>
+      </div>
+    </div>
+
+    <div className="table-card">
+      <div className="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Reported By</th>
+              <th>Category</th>
+              <th>Description</th>
+              <th>Occurred At</th>
+              <th>GPS Location</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+
+          <tbody>
+            {incidentLoading ? (
+              <tr>
+                <td colSpan={6}>Loading incident reports...</td>
+              </tr>
+            ) : incidentReports.length === 0 ? (
+              <tr>
+                <td colSpan={6}>
+                  No incident reports have been submitted.
+                </td>
+              </tr>
+            ) : (
+              incidentReports.map(item => (
+                <tr key={item.incident_id}>
+                  <td>
+                    <strong>{item.reported_by || "Guard account"}</strong>
+                    <small className="muted-text">
+                      #{item.incident_id}
+                    </small>
+                  </td>
+
+                  <td>{item.category}</td>
+
+                  <td>{item.description}</td>
+
+                  <td>
+                    {item.occurred_at
+                      ? new Date(item.occurred_at).toLocaleString()
+                      : "—"}
+                  </td>
+
+                  <td>
+                    {item.latitude != null && item.longitude != null ? (
+                      <a
+                        href={`https://www.google.com/maps?q=${item.latitude},${item.longitude}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <MapPin size={14} />
+                        View Map
+                      </a>
+                    ) : (
+                      "Not available"
+                    )}
+                  </td>
+
+                  <td>
+                    <span className="status-pill">
+                      {item.status.replaceAll("_", " ")}
+                    </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+)}
+
 
           {page === "Payroll" && <Payroll />}
 
